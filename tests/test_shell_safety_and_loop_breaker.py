@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests.helpers import agy_cmd_payload, agy_edit_payload, cc_cmd_payload, make_governed_repo
 
@@ -246,6 +248,12 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             for bad_rm in bad_rms:
                 d = explain_decision(agy_cmd_payload(bad_rm, repo))
                 self.assertEqual(d.rule_id, "artifact.protected_dir_delete_denied", bad_rm)
+
+            win_style_repo = str(repo).replace("/", "\\")
+            with mock.patch.dict(os.environ, {"EXECUTION_GOVERNOR_PLATFORM": "win32"}):
+                for win_rm in (f"rm -rf {win_style_repo}", r"rm -rf .\artifacts\run1"):
+                    d_win = explain_decision(agy_cmd_payload(win_rm, repo))
+                    self.assertEqual(d_win.rule_id, "artifact.protected_dir_delete_denied", win_rm)
 
             # Strictly outside repo (../other/artifacts) and .github/ are allowed.
             for ok_rm in (

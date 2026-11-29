@@ -672,11 +672,66 @@ def check_shell_hang_hazards(
     return None
 
 
-def _tokenize_clause(clause: str) -> list[str]:
+def _escape_windows_unquoted_backslashes(src: str) -> str:
+    out: list[str] = []
+    in_s = False
+    in_d = False
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if in_s:
+            out.append(ch)
+            if ch == "'":
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            if ch == "\\" and i + 1 < n and src[i + 1] in ('"', "\\", "$", "`"):
+                out.append(ch)
+                out.append(src[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if ch == "'":
+            in_s = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_d = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and (i + 1 == n or src[i + 1] not in ('"', "'")):
+            out.append("\\\\")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def tokenize_shell_words(clause: str, *, platform_override: str = "") -> list[str]:
+    """Split a shell clause into words while preserving unquoted Windows path backslashes."""
+    plat = (
+        platform_override
+        or os.environ.get("EXECUTION_GOVERNOR_PLATFORM")
+        or sys.platform
+    ).strip().lower()
+    prepared = _escape_windows_unquoted_backslashes(clause) if plat.startswith("win") else clause
     try:
-        return shlex.split(clause, posix=True)
+        return shlex.split(prepared, posix=True)
     except ValueError:
         return clause.split()
+
+
+def _tokenize_clause(clause: str) -> list[str]:
+    return tokenize_shell_words(clause)
 
 
 def _unwrap_reserve_run(tokens: list[str]) -> list[str] | None:

@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ from execution_governor.preflight import compute_tree_digest, matches_heavy_comm
 from execution_governor.shell_safety import (
     is_python_command,
     strip_heredoc_bodies,
+    tokenize_shell_words,
     unwrap_runner_tokens,
 )
 
@@ -121,10 +121,7 @@ def _read_json(path: Path) -> Any:
 
 
 def _tokenize_shell(src: str) -> list[str]:
-    try:
-        return shlex.split(src, posix=True)
-    except ValueError:
-        return src.split()
+    return tokenize_shell_words(src)
 
 
 def _split_clauses_simple(shell_src: str) -> list[str]:
@@ -624,6 +621,9 @@ def record_inflight_cmd(
     required_env: dict[str, str],
 ) -> None:
     """Persist command start timestamp for PostToolUse duration measurement."""
+    base_cmd = _strip_exported_prefix(cmd, required_env)
+    if not script_key_from_cmd(base_cmd):
+        return
     path = root / ".agents" / "state" / "inflight_cmds.json"
     data = _read_json(path)
     state: dict[str, Any] = data if isinstance(data, dict) else {}
@@ -637,8 +637,9 @@ def record_inflight_cmd(
     entry = {"cmd": cmd, "ts_epoch": now_epoch}
     if call_id:
         pruned[f"id:{call_id}"] = entry
-    base_cmd = _strip_exported_prefix(cmd, required_env)
     pruned[f"hash:{_cmd_hash(base_cmd)}"] = entry
+    if isinstance(data, dict) and pruned == data:
+        return
     _atomic_write_json(path, pruned)
 
 
