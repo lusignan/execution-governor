@@ -1,0 +1,10 @@
+# Execution Governor Operating Rules
+
+When `.agents/harness.json` is present in a repository (or inherited from the main repository of a linked git worktree), Execution Governor enforces deterministic physical-execution invariants at `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop` boundaries:
+
+1. **Host-Singleton Compute Leases:** Wrap multi-worker or heavy compute jobs with `execution-governor reserve run <NAME> -- <CMD...>` (or adopt existing process groups via `execution-governor reserve adopt <NAME> <PGID...>`) so concurrent repositories share the physical host CPU and RAM ceiling without OOM thrashing.
+2. **Dirty-Tree Preflight Stamp:** Before launching any heavy workload matched by `heavy_command_patterns`, run the configured preflight command (`execution-governor stamp-preflight -- <CMD...>`) so `.agents/state/preflight_receipt.json` carries a fresh `PASS` status and matching SHA-256 source-tree digest.
+3. **Immutable Dual-ETA Honesty:** Once `.agents/state/roadmap_clock.json` locks `original_eta_utc`, never reset it silently. Once past `original_eta_utc`, every schedule or ETA update must explicitly cite both `original` target and cumulative `slip`.
+4. **Measured Canary Tables:** Measure a 1-unit canary before populating timing, memory, or ETA Markdown tables; do not leave bare `ESTIMATE`, `TBD`, or `MISSING` placeholders unless explicitly authorized with `[allow-unmeasured-spec]`.
+5. **Artifact Safety & Non-Interactive Shell Hygiene:** Never run blind force-rebuild flags on heavy jobs, never run `rm -rf` or `shutil.rmtree` on protected output directories or inside `finally:` blocks, never invoke bare interactive Python REPLs or open-stdin hook scripts, and never detach background processes with `nohup`/`setsid ... &` or `disown` without `wait`.
+6. **Thread-Cap Environment Variables:** Let `required_env` injection cap native BLAS/OpenMP/Polars threadpools (`OMP_NUM_THREADS=1`, `POLARS_MAX_THREADS=1`, `PYTHONHASHSEED=0`) on Python invocations so worker counts never multiply hidden thread oversubscription.

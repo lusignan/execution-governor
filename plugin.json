@@ -1,0 +1,18 @@
+{
+  "name": "execution-governor",
+  "displayName": "Execution Governor",
+  "version": "0.1.0",
+  "description": "Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, and shell hang guard for Google Antigravity and Claude Code (0 LLM tokens, pure Python stdlib).",
+  "author": {
+    "name": "Zac de Lusignan",
+    "url": "https://github.com/lusignan"
+  },
+  "repository": "https://github.com/lusignan/execution-governor",
+  "homepage": "https://github.com/lusignan/execution-governor",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run a governed compute campaign under host CPU/RAM leases with SHA-256 preflight stamping",
+    "Explain how Execution Governor evaluates a shell command or edit against .agents/harness.json",
+    "Inspect active host leases, preflight source digest, and immutable Dual-ETA roadmap clock"
+  ]
+}

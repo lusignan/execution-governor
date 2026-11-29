@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none" role="img" aria-label="execution-governor">
+  <rect width="1280" height="640" fill="#F6F7F2"/>
+  <rect x="72" y="64" width="1136" height="512" rx="12" stroke="#9FBBCD" stroke-width="2"/>
+  <path d="M72 132H1208" stroke="#9FBBCD" stroke-width="1.5"/>
+  <path d="M72 508H1208" stroke="#9FBBCD" stroke-width="1.5"/>
+  <path d="M520 132V508" stroke="#9FBBCD" stroke-opacity="0.55" stroke-width="1.5"/>
+  <g id="header-bar-geometry">
+    <path d="M108 91H128L120 105H100Z" fill="#9FBBCD"/>
+    <rect x="142" y="94" width="160" height="8" rx="2" fill="#1E292D"/>
+    <rect x="316" y="94" width="76" height="8" rx="2" fill="#9FBBCD"/>
+    <rect x="980" y="94" width="110" height="8" rx="2" fill="#9FBBCD"/>
+    <rect x="1104" y="94" width="68" height="8" rx="2" fill="#1E292D"/>
+  </g>
+  <g id="left-governor-emblem">
+    <circle cx="296" cy="320" r="128" stroke="#9FBBCD" stroke-width="5"/>
+    <circle cx="296" cy="320" r="102" stroke="#9FBBCD" stroke-opacity="0.6" stroke-width="2"/>
+    <path d="M296 176V208M296 432V464M152 320H184M408 320H440" stroke="#9FBBCD" stroke-width="5" stroke-linecap="square"/>
+    <path d="M296 212V428" stroke="#1E292D" stroke-width="9" stroke-linecap="square"/>
+    <path d="M296 230L382 320L296 410L210 320Z" stroke="#1E292D" stroke-width="12" stroke-linejoin="miter"/>
+    <path d="M172 320H420" stroke="#1E292D" stroke-width="7" stroke-linecap="square"/>
+    <circle cx="210" cy="320" r="21" fill="#1E292D"/>
+    <circle cx="210" cy="320" r="8" fill="#9FBBCD"/>
+    <circle cx="382" cy="320" r="21" fill="#1E292D"/>
+    <circle cx="382" cy="320" r="8" fill="#9FBBCD"/>
+    <rect x="276" y="210" width="40" height="18" rx="3" fill="#1E292D"/>
+    <rect x="276" y="412" width="40" height="18" rx="3" fill="#1E292D"/>
+    <circle cx="296" cy="320" r="26" fill="#1E292D"/>
+    <circle cx="296" cy="320" r="10" fill="#F6F7F2"/>
+  </g>
+  <g id="right-control-plane-schematic">
+    <rect x="576" y="180" width="572" height="58" rx="8" stroke="#1E292D" stroke-width="2.5"/>
+    <rect x="594" y="198" width="22" height="22" rx="4" fill="#1E292D"/>
+    <rect x="634" y="203" width="220" height="12" rx="3" fill="#1E292D"/>
+    <rect x="876" y="203" width="170" height="12" rx="3" fill="#9FBBCD"/>
+    <circle cx="1116" cy="209" r="9" fill="#9FBBCD"/>
+
+    <rect x="576" y="256" width="572" height="58" rx="8" stroke="#1E292D" stroke-width="2.5"/>
+    <rect x="594" y="274" width="22" height="22" rx="4" fill="#9FBBCD"/>
+    <rect x="634" y="279" width="260" height="12" rx="3" fill="#1E292D"/>
+    <rect x="916" y="279" width="130" height="12" rx="3" fill="#9FBBCD"/>
+    <circle cx="1116" cy="285" r="9" fill="#1E292D"/>
+
+    <rect x="576" y="332" width="572" height="58" rx="8" stroke="#1E292D" stroke-width="2.5"/>
+    <rect x="594" y="350" width="22" height="22" rx="4" fill="#1E292D"/>
+    <rect x="634" y="355" width="196" height="12" rx="3" fill="#1E292D"/>
+    <rect x="852" y="355" width="194" height="12" rx="3" fill="#9FBBCD"/>
+    <circle cx="1116" cy="361" r="9" fill="#9FBBCD"/>
+
+    <rect x="576" y="408" width="572" height="58" rx="8" stroke="#1E292D" stroke-width="2.5"/>
+    <rect x="594" y="426" width="22" height="22" rx="4" fill="#9FBBCD"/>
+    <rect x="634" y="431" width="240" height="12" rx="3" fill="#1E292D"/>
+    <rect x="896" y="431" width="150" height="12" rx="3" fill="#9FBBCD"/>
+    <circle cx="1116" cy="437" r="9" fill="#1E292D"/>
+  </g>
+  <g id="footer-bar-geometry">
+    <rect x="108" y="538" width="180" height="8" rx="2" fill="#1E292D"/>
+    <rect x="304" y="538" width="120" height="8" rx="2" fill="#9FBBCD"/>
+    <rect x="440" y="538" width="160" height="8" rx="2" fill="#1E292D"/>
+    <rect x="616" y="538" width="140" height="8" rx="2" fill="#9FBBCD"/>
+    <rect x="1012" y="538" width="160" height="8" rx="2" fill="#1E292D"/>
+  </g>
+</svg>

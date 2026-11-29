@@ -1,0 +1,50 @@
+{
+  "execution-governor": {
+    "PreInvocation": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/governor_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|execute_command|Bash|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/governor_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|execute_command|Bash|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/governor_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/governor_hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

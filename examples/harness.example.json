@@ -1,0 +1,47 @@
+{
+  "authorized_cores": 4,
+  "prefer_performance_cores": true,
+  "host_max_cores": 0,
+  "host_max_ram_gib": 0.0,
+  "min_free_ram_gb": 6.0,
+  "stop_floor_free_ram_gb": 4.0,
+  "max_worker_rss_mib": 2048.0,
+  "max_group_rss_gib": 8.0,
+  "max_stage_wall_minutes": 60,
+  "preflight_command": "execution-governor stamp-preflight -- python3 -m unittest discover -s tests -q",
+  "preflight_receipt": ".agents/state/preflight_receipt.json",
+  "preflight_max_age_seconds": 86400,
+  "watched_source_globs": [
+    "src/**/*.py",
+    "configs/**/*.toml"
+  ],
+  "heavy_command_patterns": [
+    "\\btrain_stage\\.py\\b",
+    "\\brun_benchmark\\.py\\b",
+    "\\beval_harness\\.py\\b"
+  ],
+  "forbid_force_flags": [
+    "--force",
+    "--rebuild-all",
+    "--overwrite-all"
+  ],
+  "protected_output_dirs": [
+    "artifacts",
+    "data/predictions"
+  ],
+  "frozen_eval_metrics": [
+    "val_loss",
+    "ndcg_at_10",
+    "brier_score"
+  ],
+  "max_worker_unedited_probes": 5,
+  "max_worker_solo_seconds": 2700,
+  "enable_global_shell_hang_guard": true,
+  "required_env": {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "POLARS_MAX_THREADS": "1",
+    "PYTHONHASHSEED": "0"
+  }
+}

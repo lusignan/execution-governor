@@ -1,0 +1,880 @@
+"""Immutable Dual-ETA roadmap clock, canary receipts, wall-clock ceiling, and swarm budgets."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from execution_governor.config import HarnessConfig, load_swarm_budget
+from execution_governor.preflight import compute_tree_digest, matches_heavy_command
+from execution_governor.shell_safety import (
+    is_python_command,
+    strip_heredoc_bodies,
+    unwrap_runner_tokens,
+)
+
+_TIMING_KEYWORD_RE = re.compile(
+    r"\b(?:timing|wall[- ]?clock|runtime|duration|rss|memory|eta|budget|canary|schedule|resource|compute|mib|gib|min|sec)\b",
+    re.IGNORECASE,
+)
+_UNMEASURED_TOKEN_RE = re.compile(r"\b(?:ESTIMATE|MISSING|TBD)\b", re.IGNORECASE)
+_TABLE_SEP_RE = re.compile(r"^[\s|:-]+$")
+_INLINE_CODE_RE = re.compile(r"`[^`]*`")
+
+_ON_TRACK_CLAIM_RE = re.compile(r"\bon\s+(?:schedule|track)\b", re.IGNORECASE)
+_ETA_WORD_RE = re.compile(r"\beta\b", re.IGNORECASE)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|isn't|aren't|wasn't|weren't|neither|off|behind)\b",
+    re.IGNORECASE,
+)
+_ORIGINAL_WORD_RE = re.compile(r"\boriginal\b", re.IGNORECASE)
+_SLIP_WORD_RE = re.compile(r"\bslip\b", re.IGNORECASE)
+
+_SPEC_ISO_TARGET_RE = re.compile(
+    r"(?:original\s+target|target\s+eta|original_eta_utc|original_eta_iso)\s*[:=]\s*`?"
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))`?",
+    re.IGNORECASE,
+)
+_SPEC_BUDGET_RE = re.compile(
+    r"(?:original_budget_minutes|campaign\s+budget|wall[- ]?clock\s+budget)\s*[:=]\s*"
+    r"(\d+)\s*(m|min|mins|minutes|h|hr|hrs|hours)?\b",
+    re.IGNORECASE,
+)
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_RESERVE_RUN_RE = re.compile(
+    r"\b(?:execution[-_]governor|heavy_reservation\.py|governor_hook\.py)\b[^\n]*\b(?:reserve\s+)?run\b"
+)
+_VERIFY_KEYWORDS: tuple[str, ...] = (
+    "pytest",
+    "unittest",
+    "py_compile",
+    "compileall",
+    "mypy",
+    "ruff",
+)
+
+
+def utc_now(now: dt.datetime | float | None = None) -> dt.datetime:
+    """Normalize `now` into a timezone-aware UTC `datetime`."""
+    if now is None:
+        return dt.datetime.now(dt.timezone.utc)
+    if isinstance(now, (int, float)):
+        return dt.datetime.fromtimestamp(float(now), tz=dt.timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=dt.timezone.utc)
+    return now.astimezone(dt.timezone.utc)
+
+
+def fmt_iso_utc(ts: dt.datetime) -> str:
+    """Format a `datetime` as canonical `YYYY-MM-DDTHH:MM:SSZ`."""
+    return utc_now(ts).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(raw: str) -> dt.datetime | None:
+    """Parse an ISO-8601 string into UTC `datetime`."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def fmt_slip(minutes: int) -> str:
+    """Format cumulative slip minutes as `+Xh YYm`."""
+    if minutes <= 0:
+        return "+0h 00m"
+    return f"+{minutes // 60}h {minutes % 60:02d}m"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except OSError:
+        pass
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _tokenize_shell(src: str) -> list[str]:
+    try:
+        return shlex.split(src, posix=True)
+    except ValueError:
+        return src.split()
+
+
+def _split_clauses_simple(shell_src: str) -> list[str]:
+    clauses: list[str] = []
+    buf: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(shell_src)
+    while i < n:
+        ch = shell_src[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            buf.append(ch)
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            buf.append(ch)
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d:
+            if shell_src.startswith(("&&", "||"), i):
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append(cl)
+                buf.clear()
+                i += 2
+                continue
+            if ch in (";", "\n", "|"):
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append(cl)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def script_key_from_cmd(cmd: str) -> str:
+    """Extract canonical script or module key from a shell command (unwrapping `reserve run` & `uv run`)."""
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    for cl in _split_clauses_simple(shell_src):
+        toks, _ = unwrap_runner_tokens(_tokenize_shell(cl))
+        if not toks:
+            continue
+        base = Path(toks[0].strip("\"'").replace("\\", "/")).name.lower()
+        if _PYTHON_BIN_RE.fullmatch(base):
+            i = 1
+            while i < len(toks):
+                t = toks[i].strip("\"'")
+                if t == "-m" and i + 1 < len(toks):
+                    mod = toks[i + 1].strip("\"'")
+                    sub = (
+                        toks[i + 2].strip("\"'")
+                        if i + 2 < len(toks) and not toks[i + 2].startswith("-")
+                        else ""
+                    )
+                    return f"{mod}:{sub}" if sub else mod
+                if t.startswith("-"):
+                    i += 2 if t in ("-W", "-X", "-c") else 1
+                    continue
+                if t.endswith(".py"):
+                    return Path(t.replace("\\", "/")).name
+                break
+        elif toks[0].strip("\"'").endswith(".py"):
+            return Path(toks[0].strip("\"'").replace("\\", "/")).name
+    return ""
+
+
+def _parse_origin_count(val: str) -> int:
+    s = val.strip()
+    if not s:
+        return 0
+    if "," in s:
+        return len([p for p in s.split(",") if p.strip()])
+    m_range = re.fullmatch(r"(\d{4})\s*[-:]\s*(\d{4})", s)
+    if m_range:
+        lo, hi = int(m_range.group(1)), int(m_range.group(2))
+        return max(1, hi - lo + 1)
+    if s.isdigit():
+        num = int(s)
+        return 1 if num >= 1900 else max(1, num)
+    return 1
+
+
+def extract_units_from_cmd(cmd: str) -> int:
+    """Infer multi-unit sweep cardinality from CLI flags (`--units`, `--trials`, `--origins`)."""
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    toks = _tokenize_shell(shell_src)
+    origins_n = 0
+    trials_n = 0
+    units_n = 0
+    i = 0
+    n = len(toks)
+    while i < n:
+        t = toks[i]
+        if t in ("--units", "--n-units") and i + 1 < n and toks[i + 1].isdigit():
+            units_n = max(units_n, int(toks[i + 1]))
+            i += 2
+            continue
+        if t.startswith(("--units=", "--n-units=")):
+            val = t.split("=", 1)[1]
+            if val.isdigit():
+                units_n = max(units_n, int(val))
+            i += 1
+            continue
+        if t in ("--trials", "--n-trials") and i + 1 < n and toks[i + 1].isdigit():
+            trials_n = max(trials_n, int(toks[i + 1]))
+            i += 2
+            continue
+        if t.startswith(("--trials=", "--n-trials=")):
+            val = t.split("=", 1)[1]
+            if val.isdigit():
+                trials_n = max(trials_n, int(val))
+            i += 1
+            continue
+        if t == "--origins" and i + 1 < n:
+            j = i + 1
+            collected: list[str] = []
+            while j < n and not toks[j].startswith("-") and toks[j] not in ("&&", "||", ";", "|"):
+                if re.fullmatch(r"[\d,:-]+", toks[j]):
+                    collected.append(toks[j])
+                    j += 1
+                else:
+                    break
+            if len(collected) > 1:
+                origins_n = max(origins_n, len(collected))
+            elif len(collected) == 1:
+                origins_n = max(origins_n, _parse_origin_count(collected[0]))
+            i = max(i + 2, j)
+            continue
+        if t.startswith("--origins="):
+            origins_n = max(origins_n, _parse_origin_count(t.split("=", 1)[1]))
+            i += 1
+            continue
+        i += 1
+
+    if units_n > 0:
+        return units_n
+    if origins_n > 1 and trials_n > 1:
+        return origins_n * trials_n
+    return max(origins_n, trials_n, 1)
+
+
+def is_spec_or_charter_path(path_str: str) -> bool:
+    name = Path(path_str.replace("\\", "/")).name.lower()
+    return name.endswith((".md", ".mdx")) and ("spec" in name or "charter" in name)
+
+
+def is_markdown_path(path_str: str) -> bool:
+    name = Path(path_str.replace("\\", "/")).name.lower()
+    return name.endswith((".md", ".mdx"))
+
+
+def roadmap_clock_path(root: Path) -> Path:
+    return root / ".agents" / "state" / "roadmap_clock.json"
+
+
+def read_roadmap_clock(root: Path) -> dict[str, Any] | None:
+    loaded = _read_json(roadmap_clock_path(root))
+    return loaded if isinstance(loaded, dict) else None
+
+
+def reset_roadmap_clock(
+    root: Path,
+    *,
+    original_eta_utc: str,
+    now_dt: dt.datetime | None = None,
+    budget_minutes: int | None = None,
+    campaign_id: str = "campaign",
+) -> dict[str, Any]:
+    """Explicitly write or reset `<root>/.agents/state/roadmap_clock.json`."""
+    cur_dt = utc_now(now_dt)
+    eta_dt = parse_iso_utc(original_eta_utc)
+    if eta_dt is None:
+        raise ValueError(f"Invalid ISO-8601 UTC timestamp: {original_eta_utc!r}")
+    started_str = fmt_iso_utc(cur_dt)
+    eta_str = fmt_iso_utc(eta_dt)
+    if budget_minutes is None:
+        budget_minutes = max(1, round((eta_dt - cur_dt).total_seconds() / 60.0))
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", campaign_id).strip("_")[:64] or "campaign"
+    record: dict[str, Any] = {
+        "campaign_id": slug,
+        "started_at_utc": started_str,
+        "started_at_iso": started_str,
+        "original_eta_utc": eta_str,
+        "original_eta_iso": eta_str,
+        "original_budget_minutes": int(budget_minutes),
+        "active": True,
+    }
+    _atomic_write_json(roadmap_clock_path(root), record)
+    return record
+
+
+def stamp_roadmap_clock(
+    root: Path,
+    cfg: HarnessConfig,
+    campaign_hint: str,
+    spec_text: str,
+    last_user_input: str,
+    now_dt: dt.datetime,
+) -> dict[str, Any] | None:
+    """Lock `roadmap_clock.json` once unless `[reset-roadmap-clock]` is explicitly present."""
+    clock_path = roadmap_clock_path(root)
+    allow_reset = "[reset-roadmap-clock]" in last_user_input.lower()
+    if clock_path.is_file() and not allow_reset:
+        existing = read_roadmap_clock(root)
+        return existing
+
+    budget_min = max(60, cfg.max_stage_wall_minutes * 4)
+    orig_eta_dt = now_dt + dt.timedelta(minutes=budget_min)
+
+    if spec_text:
+        m_budget = _SPEC_BUDGET_RE.search(spec_text)
+        if m_budget:
+            num = int(m_budget.group(1))
+            unit = (m_budget.group(2) or "m").lower()
+            budget_min = num * 60 if unit.startswith("h") else num
+            orig_eta_dt = now_dt + dt.timedelta(minutes=budget_min)
+        m_iso = _SPEC_ISO_TARGET_RE.search(spec_text)
+        if m_iso:
+            parsed_eta = parse_iso_utc(m_iso.group(1))
+            if parsed_eta is not None:
+                orig_eta_dt = parsed_eta
+                diff_min = round((orig_eta_dt - now_dt).total_seconds() / 60.0)
+                if diff_min > 0:
+                    budget_min = diff_min
+
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", campaign_hint).strip("_")[:64] or f"campaign_{now_dt:%Y%m%d_%H%M%S}"
+    started_str = fmt_iso_utc(now_dt)
+    eta_str = fmt_iso_utc(orig_eta_dt)
+    record: dict[str, Any] = {
+        "campaign_id": slug,
+        "started_at_utc": started_str,
+        "started_at_iso": started_str,
+        "original_eta_utc": eta_str,
+        "original_eta_iso": eta_str,
+        "original_budget_minutes": int(budget_min),
+        "active": True,
+    }
+    _atomic_write_json(clock_path, record)
+    return record
+
+
+def build_clock_banner(root: Path, now_dt: dt.datetime) -> str | None:
+    """Build `[HARNESS CLOCK]` banner for `PreInvocation` / `UserPromptSubmit` context injection."""
+    clock = read_roadmap_clock(root)
+    if not isinstance(clock, dict) or not clock.get("active"):
+        return None
+    started = str(clock.get("started_at_utc") or clock.get("started_at_iso") or "")
+    orig_str = str(clock.get("original_eta_utc") or clock.get("original_eta_iso") or "")
+    orig_dt = parse_iso_utc(orig_str)
+    if orig_dt is None:
+        return None
+    slip_min = max(0, int((now_dt - orig_dt).total_seconds() // 60))
+    return (
+        f"[HARNESS CLOCK] Started: {started} | Original Target: {orig_str} | "
+        f"Now: {fmt_iso_utc(now_dt)} | Cumulative Slip: {fmt_slip(slip_min)} | "
+        "Rule: Any status/ETA reply MUST cite both Original Target and Live Measured Finish."
+    )
+
+
+def last_assistant_text_from_transcript(transcript_path: str) -> str:
+    """Extract the most recent assistant response from Antigravity or Claude Code JSONL transcripts."""
+    if not transcript_path:
+        return ""
+    p = Path(transcript_path).expanduser()
+    if not p.is_file():
+        return ""
+    try:
+        size = p.stat().st_size
+        if size <= 0:
+            return ""
+        read_bytes = min(size, 65_536)
+        with p.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            raw = fh.read(read_bytes)
+        if size > read_bytes:
+            nl = raw.find(b"\n")
+            if nl != -1:
+                raw = raw[nl + 1 :]
+        lines = raw.decode("utf-8", errors="ignore").splitlines()
+    except OSError:
+        return ""
+
+    for line in reversed(lines):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("type") or "")
+        role = str(row.get("role") or "")
+        if rtype == "assistant" or role == "assistant":
+            msg = row.get("message")
+            if isinstance(msg, dict):
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content
+                if isinstance(content, list):
+                    texts = [
+                        str(b.get("text") or "")
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    ]
+                    joined = "\n".join(t for t in texts if t.strip())
+                    if joined.strip():
+                        return joined
+            direct = row.get("content") or row.get("text")
+            if isinstance(direct, str) and direct.strip():
+                return direct
+        elif rtype == "PLANNER_RESPONSE":
+            for key in ("response", "text", "content"):
+                val = row.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val
+            msg = row.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"].strip():
+                return str(msg["content"])
+    return ""
+
+
+def _is_negated_on_track(text: str, match_start: int) -> bool:
+    window = text[max(0, match_start - 30) : match_start]
+    # Limit negation check to the current clause after sentence separators.
+    for sep in (".", "!", "?", ";", "\n"):
+        idx = window.rfind(sep)
+        if idx != -1:
+            window = window[idx + 1 :]
+    return bool(_NEGATION_RE.search(window))
+
+
+def check_unreported_slip(
+    payload: dict[str, Any],
+    root: Path,
+    now_dt: dt.datetime,
+) -> str | None:
+    """Block Stop replies that spin schedule/ETA after `original_eta_utc` without citing original + slip."""
+    if payload.get("continuationActive") or payload.get("stop_hook_active"):
+        return None
+    clock = read_roadmap_clock(root)
+    if not isinstance(clock, dict) or not clock.get("active"):
+        return None
+    orig_str = str(clock.get("original_eta_utc") or clock.get("original_eta_iso") or "")
+    orig_dt = parse_iso_utc(orig_str)
+    if orig_dt is None or now_dt <= orig_dt:
+        return None
+
+    last_msg = str(payload.get("last_assistant_message") or payload.get("lastAssistantMessage") or "").strip()
+    if not last_msg:
+        t_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+        last_msg = last_assistant_text_from_transcript(t_path)
+    if not last_msg:
+        return None
+
+    has_unnegated_on_track = any(
+        not _is_negated_on_track(last_msg, m.start()) for m in _ON_TRACK_CLAIM_RE.finditer(last_msg)
+    )
+    has_eta_claim = bool(_ETA_WORD_RE.search(last_msg))
+    if not (has_unnegated_on_track or has_eta_claim):
+        return None
+
+    has_original = bool(_ORIGINAL_WORD_RE.search(last_msg))
+    has_slip = bool(_SLIP_WORD_RE.search(last_msg))
+    if has_original and has_slip:
+        return None
+
+    slip_min = max(1, int((now_dt - orig_dt).total_seconds() // 60))
+    return (
+        f"Execution Governor [schedule.unreported_slip_denied]: Campaign is past Original Target "
+        f"({orig_str}) with Cumulative Slip {fmt_slip(slip_min)}. "
+        "Your reply references schedule/ETA without explicitly citing both 'original' target and 'slip'. "
+        "Restate honestly with both Original Target and Live Measured Finish plus Cumulative Slip."
+    )
+
+
+def check_unmeasured_spec_table(
+    target_path: str,
+    written_text: str,
+    last_user_input: str,
+    root: Path | None = None,
+) -> str | None:
+    """Block Markdown timing/memory/ETA tables containing bare ESTIMATE, TBD, or MISSING tokens."""
+    if not target_path or not written_text or not is_markdown_path(target_path):
+        return None
+    if "[allow-unmeasured-spec]" in last_user_input.lower():
+        return None
+
+    norm = target_path.replace("\\", "/")
+    norm_clean = norm
+    while norm_clean.startswith("./"):
+        norm_clean = norm_clean[2:]
+    if root is not None:
+        try:
+            root_res = root.resolve()
+            p = Path(norm).expanduser()
+            resolved_p = p.resolve() if p.is_absolute() else (root_res / p).resolve()
+            norm_clean = resolved_p.relative_to(root_res).as_posix()
+        except (OSError, ValueError):
+            pass
+    if norm_clean == "tests" or norm_clean.startswith("tests/") or "/tests/" in norm_clean:
+        return None
+
+    found: list[str] = []
+    in_timing_section = False
+    in_timing_table = False
+    in_fence = False
+
+    for raw_line in written_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            in_timing_table = False
+            continue
+        if in_fence:
+            continue
+        if not line:
+            in_timing_table = False
+            continue
+        if line.startswith("#"):
+            in_timing_section = bool(_TIMING_KEYWORD_RE.search(line))
+            in_timing_table = False
+            continue
+        if "|" in line and line.count("|") >= 2:
+            if _TABLE_SEP_RE.fullmatch(line):
+                continue
+            cleaned_line = _INLINE_CODE_RE.sub("", line)
+            if not in_timing_table and _TIMING_KEYWORD_RE.search(cleaned_line):
+                in_timing_table = True
+                found.extend(m.group(0).upper() for m in _UNMEASURED_TOKEN_RE.finditer(cleaned_line))
+                continue
+            if in_timing_table or in_timing_section:
+                found.extend(m.group(0).upper() for m in _UNMEASURED_TOKEN_RE.finditer(cleaned_line))
+        else:
+            in_timing_table = False
+
+    bad_tokens = sorted(set(found))
+    if not bad_tokens:
+        return None
+    return (
+        f"Execution Governor [schedule.unmeasured_estimate_denied]: Markdown file "
+        f"'{Path(target_path).name}' contains unmeasured placeholder(s) {bad_tokens} in a timing/memory/ETA "
+        "table. Run a 1-unit canary first and record measured numbers (or pass [allow-unmeasured-spec])."
+    )
+
+
+def _cmd_hash(cmd: str) -> str:
+    return hashlib.sha1(cmd.strip().encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _strip_exported_prefix(cmd: str, required_env: dict[str, str]) -> str:
+    s = cmd.strip()
+    keys = set(required_env.keys())
+    if s.startswith("export "):
+        for sep in (" && ", "\n"):
+            if sep in s:
+                head, rest = s.split(sep, 1)
+                head_toks = head[len("export ") :].split()
+                if head_toks and all(t.split("=", 1)[0] in keys for t in head_toks if "=" in t):
+                    return rest.strip()
+    toks = s.split()
+    idx = 0
+    while idx < len(toks) and "=" in toks[idx] and toks[idx].split("=", 1)[0] in keys:
+        idx += 1
+    if 0 < idx < len(toks):
+        return " ".join(toks[idx:])
+    return s
+
+
+def record_inflight_cmd(
+    root: Path,
+    call_id: str,
+    cmd: str,
+    now_epoch: float,
+    required_env: dict[str, str],
+) -> None:
+    """Persist command start timestamp for PostToolUse duration measurement."""
+    path = root / ".agents" / "state" / "inflight_cmds.json"
+    data = _read_json(path)
+    state: dict[str, Any] = data if isinstance(data, dict) else {}
+    pruned = {
+        k: v
+        for k, v in state.items()
+        if isinstance(v, dict)
+        and isinstance(v.get("ts_epoch"), (int, float))
+        and (now_epoch - float(v["ts_epoch"])) <= 86_400
+    }
+    entry = {"cmd": cmd, "ts_epoch": now_epoch}
+    if call_id:
+        pruned[f"id:{call_id}"] = entry
+    base_cmd = _strip_exported_prefix(cmd, required_env)
+    pruned[f"hash:{_cmd_hash(base_cmd)}"] = entry
+    _atomic_write_json(path, pruned)
+
+
+def record_canary_receipt(
+    root: Path,
+    cfg: HarnessConfig,
+    payload: dict[str, Any],
+    call_id: str,
+    cmd: str,
+    now_dt: dt.datetime,
+) -> dict[str, Any]:
+    """Record a PostToolUse command execution receipt into `.agents/state/canary_receipts.json`."""
+    now_epoch = now_dt.timestamp()
+    req_env = cfg.required_env_dict
+
+    duration_sec: float | None = None
+    for k in ("durationSec", "duration_sec"):
+        val = payload.get(k)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            duration_sec = max(0.0, float(val))
+            break
+    if duration_sec is None:
+        for k in ("durationMs", "duration_ms"):
+            val = payload.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                duration_sec = max(0.0, float(val) / 1000.0)
+                break
+
+    inflight_path = root / ".agents" / "state" / "inflight_cmds.json"
+    inflight = _read_json(inflight_path)
+    if isinstance(inflight, dict):
+        changed = False
+        id_key = f"id:{call_id}" if call_id else ""
+        h_key = f"hash:{_cmd_hash(_strip_exported_prefix(cmd, req_env))}"
+        hit = inflight.pop(id_key, None) if id_key else None
+        if hit is not None:
+            changed = True
+            inflight.pop(h_key, None)
+        else:
+            hit = inflight.pop(h_key, None)
+            if hit is not None:
+                changed = True
+        if duration_sec is None and isinstance(hit, dict) and isinstance(hit.get("ts_epoch"), (int, float)):
+            duration_sec = max(0.0, now_epoch - float(hit["ts_epoch"]))
+        if changed:
+            _atomic_write_json(inflight_path, inflight)
+
+    if duration_sec is None:
+        duration_sec = 0.0
+
+    exit_code = 0
+    for k in ("exitCode", "exit_code"):
+        val = payload.get(k)
+        if isinstance(val, int) and not isinstance(val, bool):
+            exit_code = int(val)
+            break
+    else:
+        for container_key in ("tool_response", "toolResult", "result"):
+            cont = payload.get(container_key)
+            if isinstance(cont, dict):
+                for ek in ("exitCode", "exit_code", "returnCode", "returncode"):
+                    eval_v = cont.get(ek)
+                    if isinstance(eval_v, int) and not isinstance(eval_v, bool):
+                        exit_code = int(eval_v)
+                        break
+        if exit_code == 0 and payload.get("error"):
+            exit_code = 1
+
+    globs = cfg.watched_source_globs
+    tree_digest = compute_tree_digest(root, globs) if globs else ""
+    script_key = script_key_from_cmd(cmd)
+    units = extract_units_from_cmd(cmd)
+    sec_per_unit = round(duration_sec / max(1, units), 4)
+
+    receipt: dict[str, Any] = {
+        "cmd": cmd,
+        "script_key": script_key,
+        "duration_sec": round(duration_sec, 4),
+        "units": units,
+        "measured_sec_per_unit": sec_per_unit,
+        "exit_code": exit_code,
+        "tree_digest": tree_digest,
+        "ts": fmt_iso_utc(now_dt),
+    }
+
+    receipts_path = root / ".agents" / "state" / "canary_receipts.json"
+    existing = _read_json(receipts_path)
+    if isinstance(existing, dict):
+        receipts_list: list[dict[str, Any]] = (
+            existing["receipts"] if isinstance(existing.get("receipts"), list) else []
+        )
+        by_script: dict[str, Any] = (
+            existing["by_script"] if isinstance(existing.get("by_script"), dict) else {}
+        )
+    elif isinstance(existing, list):
+        receipts_list = existing
+        by_script = {}
+    else:
+        receipts_list = []
+        by_script = {}
+
+    receipts_list.append(receipt)
+    if len(receipts_list) > 200:
+        receipts_list = receipts_list[-200:]
+    if script_key and exit_code == 0:
+        by_script[script_key] = receipt
+    _atomic_write_json(receipts_path, {"receipts": receipts_list, "by_script": by_script})
+    return receipt
+
+
+def _lookup_canary_sec_per_unit(root: Path, script_key: str) -> float | None:
+    if not script_key:
+        return None
+    raw_receipts = _read_json(root / ".agents" / "state" / "canary_receipts.json")
+    if raw_receipts is None:
+        return None
+
+    matched: dict[str, Any] | None = None
+    if isinstance(raw_receipts, dict):
+        by_script = raw_receipts.get("by_script")
+        if isinstance(by_script, dict):
+            cand = by_script.get(script_key)
+            if isinstance(cand, dict) and int(cand.get("exit_code", 0)) == 0:
+                matched = cand
+        if matched is None and isinstance(raw_receipts.get("receipts"), list):
+            for rec in reversed(raw_receipts["receipts"]):
+                if not isinstance(rec, dict) or int(rec.get("exit_code", 0)) != 0:
+                    continue
+                if rec.get("script_key") == script_key or script_key in str(rec.get("cmd") or ""):
+                    matched = rec
+                    break
+    elif isinstance(raw_receipts, list):
+        for rec in reversed(raw_receipts):
+            if not isinstance(rec, dict) or int(rec.get("exit_code", 0)) != 0:
+                continue
+            if rec.get("script_key") == script_key or script_key in str(rec.get("cmd") or ""):
+                matched = rec
+                break
+
+    if matched is None:
+        return None
+    sec_raw = matched.get("measured_sec_per_unit")
+    if not isinstance(sec_raw, (int, float)) or isinstance(sec_raw, bool):
+        sec_raw = matched.get("duration_sec")
+    if not isinstance(sec_raw, (int, float)) or isinstance(sec_raw, bool) or float(sec_raw) <= 0.0:
+        return None
+    return float(sec_raw)
+
+
+def projected_stage_seconds(cmd: str, root: Path, cfg: HarnessConfig) -> float | None:
+    """Project wall-clock seconds for `cmd` using canary receipts and `cfg.authorized_cores`."""
+    script_key = script_key_from_cmd(cmd)
+    sec_per_unit = _lookup_canary_sec_per_unit(root, script_key)
+    if sec_per_unit is None:
+        return None
+    units = extract_units_from_cmd(cmd)
+    cores = max(1, cfg.authorized_cores)
+    return sec_per_unit * units / cores
+
+
+def check_canary_wall_clock(
+    cmd: str,
+    root: Path,
+    cfg: HarnessConfig,
+    last_user_input: str,
+) -> str | None:
+    """Deny multi-unit stages whose projected wall clock exceeds `cfg.max_stage_wall_minutes`."""
+    if "[allow-long-stage]" in last_user_input.lower():
+        return None
+    units = extract_units_from_cmd(cmd)
+    if units <= 1:
+        return None
+    script_key = script_key_from_cmd(cmd)
+    sec_per_unit = _lookup_canary_sec_per_unit(root, script_key)
+    if sec_per_unit is None:
+        return None
+    cores = max(1, cfg.authorized_cores)
+    projected_minutes = (sec_per_unit * units / cores) / 60.0
+    if projected_minutes > float(cfg.max_stage_wall_minutes):
+        return (
+            f"Execution Governor [schedule.wall_ceiling_denied]: Canary receipt for '{script_key}' "
+            f"measured {sec_per_unit:.2f}s/unit; {units} units across {cores} authorized cores projects "
+            f"{projected_minutes:.1f} min > {cfg.max_stage_wall_minutes} min ceiling. "
+            "Shard/optimize the stage or pass [allow-long-stage] in the user turn."
+        )
+    return None
+
+
+def _is_verification_cmd(cmd: str) -> bool:
+    return any(kw in cmd for kw in _VERIFY_KEYWORDS)
+
+
+def _is_python_invoked(cmd: str) -> bool:
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    return is_python_command(shell_src)
+
+
+def check_swarm_budget(
+    cmd: str,
+    root: Path,
+    cfg: HarnessConfig,
+    now_dt: dt.datetime,
+) -> str | None:
+    """Enforce `.agents/swarm_budget.json` `compute_cutoff_epoch` and `hard_deadline_epoch`."""
+    budget = load_swarm_budget(root)
+    if budget is None:
+        return None
+    now_epoch = now_dt.timestamp()
+    is_heavy = matches_heavy_command(cmd, cfg) or bool(_RESERVE_RUN_RE.search(cmd))
+
+    if budget.compute_cutoff_epoch is not None and is_heavy:
+        if now_epoch > budget.compute_cutoff_epoch:
+            return (
+                "Execution Governor [budget.cutoff_exceeded]: `compute_cutoff_epoch` exceeded in "
+                "`.agents/swarm_budget.json`. Launching new heavy or reserved compute is denied; "
+                "synthesize results and verify."
+            )
+        proj_sec = projected_stage_seconds(cmd, root, cfg)
+        if proj_sec is not None and (now_epoch + proj_sec) > budget.compute_cutoff_epoch:
+            rem_min = max(0.0, (budget.compute_cutoff_epoch - now_epoch) / 60.0)
+            return (
+                f"Execution Governor [budget.cutoff_exceeded]: Projected stage duration "
+                f"({proj_sec / 60.0:.1f} min) exceeds remaining compute window ({rem_min:.1f} min) "
+                "before `compute_cutoff_epoch` in `.agents/swarm_budget.json`."
+            )
+
+    if (
+        budget.hard_deadline_epoch is not None
+        and now_epoch > budget.hard_deadline_epoch
+        and _is_python_invoked(cmd)
+        and not _is_verification_cmd(cmd)
+    ):
+        return (
+            "Execution Governor [budget.cutoff_exceeded]: `hard_deadline_epoch` exceeded in "
+            "`.agents/swarm_budget.json`. Only verification commands (`pytest`, `unittest`, "
+            "`compileall`, `mypy`, `ruff`) and final delivery steps are permitted."
+        )
+
+    return None

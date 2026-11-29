@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none" role="img" aria-label="execution-governor">
+  <rect width="512" height="512" rx="36" fill="#F6F7F2"/>
+  <rect x="1.5" y="1.5" width="509" height="509" rx="34.5" stroke="#9FBBCD" stroke-opacity="0.65" stroke-width="2"/>
+  <rect x="32" y="32" width="448" height="448" rx="20" stroke="#9FBBCD" stroke-opacity="0.45" stroke-width="1.5"/>
+  <g id="governor-dial">
+    <circle cx="256" cy="240" r="144" stroke="#9FBBCD" stroke-width="6"/>
+    <circle cx="256" cy="240" r="118" stroke="#9FBBCD" stroke-opacity="0.55" stroke-width="2"/>
+    <path d="M256 80V114M256 366V400M96 240H130M382 240H416" stroke="#9FBBCD" stroke-width="6" stroke-linecap="square"/>
+    <path d="M142.86 126.86L164 148M348 332L369.14 353.14M369.14 126.86L348 148M164 332L142.86 353.14" stroke="#9FBBCD" stroke-width="4" stroke-linecap="square"/>
+  </g>
+  <g id="flyweight-linkage">
+    <path d="M256 116V364" stroke="#1E292D" stroke-width="10" stroke-linecap="square"/>
+    <path d="M256 138L352 240L256 342L160 240Z" stroke="#1E292D" stroke-width="14" stroke-linejoin="miter"/>
+    <path d="M116 240H396" stroke="#1E292D" stroke-width="8" stroke-linecap="square"/>
+    <circle cx="160" cy="240" r="24" fill="#1E292D"/>
+    <circle cx="160" cy="240" r="9" fill="#9FBBCD"/>
+    <circle cx="352" cy="240" r="24" fill="#1E292D"/>
+    <circle cx="352" cy="240" r="9" fill="#9FBBCD"/>
+    <rect x="234" y="114" width="44" height="22" rx="4" fill="#1E292D"/>
+    <rect x="234" y="344" width="44" height="22" rx="4" fill="#1E292D"/>
+    <circle cx="256" cy="240" r="30" fill="#1E292D"/>
+    <circle cx="256" cy="240" r="12" fill="#F6F7F2"/>
+  </g>
+  <g id="control-bars">
+    <rect x="96" y="424" width="68" height="14" rx="3" fill="#1E292D"/>
+    <rect x="180" y="424" width="68" height="14" rx="3" fill="#9FBBCD"/>
+    <rect x="264" y="424" width="68" height="14" rx="3" fill="#1E292D"/>
+    <rect x="348" y="424" width="68" height="14" rx="3" fill="#9FBBCD"/>
+  </g>
+</svg>

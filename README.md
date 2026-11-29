@@ -1,0 +1,134 @@
+<p align="left">
+  <a href="#readme"><img alt="execution-governor" src="assets/logo.svg" height="72"></a>
+</p>
+
+# Execution Governor
+
+**Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, and shell hang guard for Google Antigravity and Claude Code (`0` LLM tokens, pure Python 3.9+ stdlib).**
+
+<p align="left">
+  <a href="https://github.com/lusignan/execution-governor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/execution-governor/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
+  <a href="#quickstart"><img src="https://img.shields.io/badge/harnesses-Antigravity%20%7C%20Claude%20Code-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Antigravity | Claude Code"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
+</p>
+
+Long-running agentic engineering sessions fail on physical execution invariants long before model intelligence runs out: multiple workspaces oversubscribe host RAM and CPU simultaneously, edits slip past unverified source trees into multi-hour runs, inline shells hang on bare REPLs or open-stdin hooks, cleanup blocks delete protected artifacts, and status updates silently reset slipped deadlines. `execution-governor` enforces deterministic runtime controls across `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop` hooks with zero external packages and zero LLM calls.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    AGY["Google Antigravity\nPreInvocation / PreToolUse\nPostToolUse / Stop"] --> AD["Cross-Harness Adapter\nadapters.py"]
+    CC["Claude Code\nUserPromptSubmit / PreToolUse\nPostToolUse / Stop"] --> AD
+
+    AD --> SH["Shell Hang Firewall\nshell_safety.py\n(REPL, open-stdin hooks,\ndarwin Polars+fork, nohup &)"]
+    AD --> CFG["Config Discovery\nconfig.py\n(.agents/harness.json +\ngit worktree inheritance)"]
+
+    CFG --> PF["Preflight Digest Gate\npreflight.py\n(SHA-256 watched globs)"]
+    CFG --> SC["Dual-ETA Clock & Canaries\nschedule.py\n(roadmap_clock.json,\nwall ceiling, swarm_budget.json)"]
+    CFG --> BR["Host-Singleton Lease Broker\nbroker.py\n(host_leases.json, P-core/RAM\nbudgets, live RSS watchdog)"]
+    CFG --> AR["Artifact & Loop Guards\nshell_safety.py\n(protected dirs, outcome sweeps,\nsolo-loop breaker, required_env)"]
+```
+
+---
+
+## Core Control Surfaces
+
+1. **Host-Singleton CPU/RAM Lease Broker & RSS Watchdog (`broker.py`):**
+   - Coordinates concurrent jobs across multiple repositories and worktrees via a single host-scoped `host_leases.json` and cross-platform `host_leases.lock` (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows), never sleeping while holding the lock.
+   - Auto-detects Apple Silicon performance cores (`hw.perflevel0.logicalcpu`) and physical RAM (`0.75 * RAM`), reaps dead PIDs automatically, enforces consecutive free-RAM start gates, and terminates process groups (`SIGTERM` -> `SIGKILL`, exit `3`) on per-worker RSS, group RSS, or host free-RAM floor breaches.
+   - `Stop` hook blocks (`lease.uncovered_heavy_process`) when uncovered heavy workspace processes exceed RSS limits outside the lease broker.
+2. **SHA-256 Dirty-Tree Preflight Gate (`preflight.py`):**
+   - `stamp-preflight` runs your fast verification command, records wall duration and peak RSS MiB, computes a deterministic SHA-256 digest over `watched_source_globs`, and atomically writes `.agents/state/preflight_receipt.json`.
+   - `PreToolUse` denies (`preflight.dirty_tree_denied`) any heavy command matched by `heavy_command_patterns` whenever the receipt is missing, failed, older than `preflight_max_age_seconds`, or mismatched against the live source tree.
+3. **Immutable Dual-ETA Clock, Canary Wall Ceiling & Swarm Budgets (`schedule.py`):**
+   - Locks `original_eta_utc` once in `.agents/state/roadmap_clock.json` and injects a `[HARNESS CLOCK]` banner at `PreInvocation`/`UserPromptSubmit`.
+   - Blocks Markdown timing/memory/ETA tables containing bare `ESTIMATE`, `TBD`, or `MISSING` placeholders (`schedule.unmeasured_estimate_denied`), projects multi-unit runs from recorded `canary_receipts.json` against `max_stage_wall_minutes` (`schedule.wall_ceiling_denied`), enforces `.agents/swarm_budget.json` cutoffs (`budget.cutoff_exceeded`), and blocks slipped `Stop` replies claiming unnegated `"on track"`/`"on schedule"` or ETA without citing both `"original"` and `"slip"` (`schedule.unreported_slip_denied`).
+4. **Universal Shell Hang Firewall, Artifact Safety, Loop Breaker & Env Injection (`shell_safety.py`):**
+   - Active globally even without `.agents/harness.json`: blocks bare Python REPLs (`shell.interactive_repl_denied`), open-stdin hook invocations (`shell.hook_stdin_hang_denied`), macOS Polars + `fork` deadlocks (`shell.macos_polars_fork_denied`), and detached `nohup`/`setsid ... &` or `disown` without `wait` (`shell.detached_background_denied`).
+   - Workspace protections block forbidden `--force` rebuild flags (`artifact.force_flag_denied`), `rm -rf` and `shutil.rmtree` targeting `protected_output_dirs` or inside `finally:` blocks (`artifact.protected_dir_delete_denied`), inline sweeps over `frozen_eval_metrics` (`budget.inline_outcome_sweep_denied`), runaway unedited worker probe loops (`solo_loop.circuit_breaker`), and auto-inject missing `required_env` thread caps onto Python commands (`env.required_injected`).
+
+---
+
+## Quickstart
+
+### 1. Install (Zero Dependencies)
+
+```bash
+git clone https://github.com/lusignan/execution-governor.git && cd execution-governor
+pip install -e .
+```
+
+### 2. Verify from Your Shell
+
+```bash
+python3 hooks/governor_hook.py --self-test
+execution-governor explain --pretty --harness claude-code --command "python3"
+```
+
+### 3. Configure a Repository (`.agents/harness.json`)
+
+Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agents/harness.json` in your repository root (linked git worktrees inherit the main repository's `.agents/harness.json` automatically and may layer overrides on top). Optional hard wall-clock deadlines live in `.agents/swarm_budget.json` (see [`examples/swarm-budget.example.json`](examples/swarm-budget.example.json)).
+
+### 4. Register in Google Antigravity or Claude Code
+
+- **Google Antigravity:** Clone into `~/.gemini/config/plugins/execution-governor`. Antigravity loads `plugin.json`, `hooks.json`, `rules/AGENTS.md`, and `skills/governed-campaign/SKILL.md` automatically.
+- **Claude Code:** Register `python3 /workspace/execution-governor/hooks/governor_hook.py` under `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` in `.claude/settings.json`.
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+|---|---|
+| `execution-governor` (stdin JSON) | Evaluate Antigravity or Claude Code lifecycle hook event and write wire JSON to stdout |
+| `execution-governor --self-test` | Run deterministic built-in self-check (no-op allow + REPL hang guard) |
+| `execution-governor reserve run <NAME> [opts] -- <CMD...>` | Acquire host CPU/RAM lease, spawn child process group, and run live RSS watchdog (exit `3` on watchdog kill, `4` on timeout) |
+| `execution-governor reserve adopt <NAME> [opts] <PGID...>` | Adopt running process group(s) into the host lease store and RSS watchdog |
+| `execution-governor reserve status [--json]` | Inspect active host-singleton leases and remaining CPU/RAM headroom |
+| `execution-governor stamp-preflight [--root DIR] -- <CMD...>` | Execute preflight verification and atomically write `.agents/state/preflight_receipt.json` |
+| `execution-governor clock status [--root DIR] [--json]` | Inspect immutable `roadmap_clock.json` and cumulative slip banner |
+| `execution-governor clock reset --original-eta <ISO>` | Explicitly reset `roadmap_clock.json` for a new campaign |
+| `execution-governor digest [--root DIR] [--glob PAT...]` | Print deterministic SHA-256 source-tree digest |
+| `execution-governor explain [opts]` | Inspect structured `GovernorDecision`, rule ID, wire payload, and `config_warnings` |
+
+---
+
+## Measured Latency Benchmarks (`benchmarks/bench_governor.py`)
+
+<!-- BENCHMARK_TABLE_START -->
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0`. Warm in-process `decide()` evaluates absent-config no-ops in `0.029 ms` p50 (`0.064 ms` p99) and aggregates `0.240 ms` p50 (`0.907 ms` p99) across `1,800` iterations; cold standalone subprocess hook invocations are dominated by Python interpreter startup:
+
+| Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| PreToolUse: warm no-op (absent `.agents/harness.json`) | 300 | 0.029 | 0.036 | 0.064 | 32,443 | 0 |
+| PreToolUse: universal shell hang guard (`python3` REPL block) | 300 | 0.014 | 0.016 | 0.024 | 67,621 | 0 |
+| PreToolUse: `required_env` rewrite (Antigravity `overwrite`) | 300 | 0.338 | 0.408 | 0.464 | 2,855 | 0 |
+| PreToolUse: `required_env` rewrite (Claude Code `updatedInput`) | 300 | 0.305 | 0.389 | 0.462 | 3,131 | 0 |
+| PreToolUse: SHA-256 tree-digest preflight check (12 `.py` files) | 300 | 0.820 | 0.931 | 1.036 | 1,202 | 0 |
+| Stop: Dual-ETA slip check + uncovered-process scan | 300 | 0.065 | 0.076 | 0.106 | 14,885 | 0 |
+| **Aggregate warm in-process (`decide()`)** | **1,800** | **0.240** | **0.831** | **0.907** | **3,716** | **0** |
+| Cold hook subprocess (`python3 ./hooks/governor_hook.py`) | 15 | 131.411 | 144.519 | 158.325 | 7 | 0 |
+<!-- BENCHMARK_TABLE_END -->
+
+---
+
+## Verification & Development
+
+```bash
+python3 -m compileall -q src hooks benchmarks tests
+ruff check src tests benchmarks hooks
+mypy --strict src tests benchmarks hooks
+python3 -m unittest discover -s tests -v
+python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0
+```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-plane topology, host lease protocol, Dual-ETA state machine, and cross-harness wire schemas.
+
+## License
+
+MIT (see [`LICENSE`](LICENSE)).

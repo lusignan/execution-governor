@@ -1,0 +1,1286 @@
+"""Shell hang/deadlock blockers, artifact protection, outcome-sweep & solo-loop guards, and env injection."""
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import sys
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from execution_governor.config import HarnessConfig, parse_epoch_or_iso
+from execution_governor.preflight import matches_heavy_command
+
+_HEREDOC_OP_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_]+))")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_REDIR_OP_RE = re.compile(r"^(?:\d+|&)?(?:>>?|<<?<?)$")
+_REDIR_SELF_RE = re.compile(r"^(?:\d*&?>&\d+|\d*<&\d+)$")
+_REDIR_ATTACHED_RE = re.compile(r"^(?:\d+|&)?(?:>>?|<<?<?).+$")
+_FORK_CALL_RE = re.compile(r"\b(?:get_context|set_start_method)\s*\(\s*['\"]fork['\"]")
+_POLARS_WORD_RE = re.compile(r"\bpolars\b")
+
+_PY_REPL_FLAGS: frozenset[str] = frozenset(
+    {"-i", "-q", "-u", "-b", "-B", "-d", "-E", "-s", "-S", "-O", "-OO", "-v", "-I"}
+)
+_PY_STARTUP_FLAGS: frozenset[str] = frozenset(
+    {"-u", "-B", "-E", "-s", "-S", "-O", "-OO", "-q", "-I", "-v", "-b", "-d"}
+)
+_UV_RUN_VAL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--project",
+        "--directory",
+        "--python",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--env-file",
+    }
+)
+_UV_RUN_VAL_PREFIXES: tuple[str, ...] = (
+    "--project=",
+    "--directory=",
+    "--python=",
+    "--with=",
+    "--with-editable=",
+    "--with-requirements=",
+    "--env-file=",
+)
+_UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
+    {"--no-sync", "--quiet", "-q", "--frozen", "--isolated", "--offline", "--locked"}
+)
+_HOOK_NON_BLOCKING_ARGS: frozenset[str] = frozenset(
+    {
+        "-h",
+        "--help",
+        "--explain",
+        "--version",
+        "--self-test",
+        "--refresh-quota",
+        "reserve",
+        "stamp-preflight",
+        "clock",
+        "digest",
+        "explain",
+    }
+)
+_PY_TERMINAL_OPT_TOKENS: frozenset[str] = frozenset(
+    {"-c", "-m", "-", "-V", "--version", "-h", "--help"}
+)
+_COMPOUND_KEYWORDS: frozenset[str] = frozenset(
+    {"do", "then", "else", "elif", "time", "command", "builtin", "!", "exec"}
+)
+_SCRATCH_MARKERS: tuple[str, ...] = (".tmp", "_scratch", "_smoke", "_to_delete_", "preview")
+_FINALLY_LINE_RE = re.compile(r"^([ \t]*)finally\s*:\s*(?:#.*)?$")
+_RMTREE_CALL_RE = re.compile(r"\b(?:shutil\.)?rmtree\s*\(")
+_RMTREE_ARG_RE = re.compile(r"\b(?:shutil\.)?rmtree\s*\(\s*(?:Path\s*\(\s*)?['\"]([^'\"]+)['\"]")
+
+_INLINE_PY_RE = re.compile(r"\bpython[\d.]*\b", re.IGNORECASE)
+_EVAL_CALL_RE = re.compile(r"\b_?eval\w*\s*\(")
+_FOR_LOOP_RE = re.compile(r"\bfor\s+[A-Za-z0-9_,\s\(\)\[\]]+\bin\b")
+_VERIFY_KEYWORDS: tuple[str, ...] = ("pytest", "unittest", "py_compile", "compileall", "mypy", "ruff")
+
+_SWARM_MARKER_RE = re.compile(
+    r"(?:\[swarm\]|recorded on the board|\bpost_message\b|\bread_board\b|\bSendMessage\b|"
+    r"@(?:coordinator|all|[a-z][a-z0-9_-]*-[a-z0-9_-]+)\b)"
+)
+_MENTION_RE = re.compile(r"@[a-z][a-z0-9_-]*")
+_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "edit_file",
+        "write_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "apply_patch",
+    }
+)
+_COMMAND_TOOL_NAMES: frozenset[str] = frozenset({"run_command", "execute_command", "Bash"})
+_TRANSCRIPT_TAIL_BYTES = 262_144
+
+
+def _find_unquoted_heredoc_delims(line: str) -> list[tuple[str, bool]]:
+    delims: list[tuple[str, bool]] = []
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d and line.startswith("<<", i) and not line.startswith("<<<", i):
+            m = _HEREDOC_OP_RE.match(line, i)
+            if m is not None:
+                delim = m.group(1) or m.group(2) or m.group(3) or ""
+                if delim:
+                    delims.append((delim, line.startswith("<<-", i)))
+                i = m.end()
+                continue
+        i += 1
+    return delims
+
+
+def strip_heredoc_bodies(cmd: str) -> tuple[str, list[str]]:
+    """Split shell command into `(shell_source_without_heredoc_bodies, heredoc_body_lines)`."""
+    shell_lines: list[str] = []
+    heredoc_bodies: list[str] = []
+    active_delims: list[tuple[str, bool]] = []
+    for line in cmd.splitlines():
+        if active_delims:
+            delim, allow_tabs = active_delims[0]
+            candidate = line.lstrip("\t") if allow_tabs else line
+            if candidate.strip() == delim:
+                active_delims.pop(0)
+            else:
+                heredoc_bodies.append(line)
+            continue
+        shell_lines.append(line)
+        active_delims.extend(_find_unquoted_heredoc_delims(line))
+    return "\n".join(shell_lines), heredoc_bodies
+
+
+def _split_shell_segments(shell_src: str) -> list[str]:
+    segments: list[str] = []
+    buf: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(shell_src)
+    while i < n:
+        ch = shell_src[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            buf.append(ch)
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            buf.append(ch)
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d:
+            if shell_src.startswith(("&&", "||"), i):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2
+                continue
+            if ch in (";", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _split_pipeline_stages(segment: str) -> list[str]:
+    stages: list[str] = []
+    buf: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            buf.append(ch)
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            buf.append(ch)
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d and ch == "|":
+            prev_pipe = i > 0 and segment[i - 1] == "|"
+            next_pipe = i + 1 < n and segment[i + 1] == "|"
+            if not prev_pipe and not next_pipe:
+                st = "".join(buf).strip()
+                if st:
+                    stages.append(st)
+                buf.clear()
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
+def _split_shell_clauses(shell_src: str) -> tuple[list[str], bool]:
+    clauses: list[str] = []
+    buf: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    is_compound = False
+    i = 0
+    n = len(shell_src)
+    while i < n:
+        ch = shell_src[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            buf.append(ch)
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            buf.append(ch)
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d:
+            if shell_src.startswith(("&&", "||"), i):
+                is_compound = True
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append(cl)
+                buf.clear()
+                i += 2
+                continue
+            if ch in (";", "\n", "|"):
+                is_compound = True
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append(cl)
+                buf.clear()
+                i += 1
+                continue
+            if ch == "&":
+                prev_c = shell_src[i - 1] if i > 0 else ""
+                next_c = shell_src[i + 1] if i + 1 < n else ""
+                if prev_c not in ("&", ">", "<", "|") and next_c not in ("&", ">"):
+                    is_compound = True
+                    cl = "".join(buf).strip()
+                    if cl:
+                        clauses.append(cl)
+                    buf.clear()
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        clauses.append(tail)
+    return clauses, is_compound
+
+
+def _split_shell_clauses_with_bg(shell_src: str) -> list[tuple[str, bool]]:
+    clauses: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(shell_src)
+    while i < n:
+        ch = shell_src[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            buf.append(ch)
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            buf.append(ch)
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d:
+            if shell_src.startswith(("&&", "||"), i):
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append((cl, False))
+                buf.clear()
+                i += 2
+                continue
+            if ch in (";", "\n", "(", ")", "{", "}"):
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append((cl, False))
+                buf.clear()
+                i += 1
+                continue
+            if ch == "|" and (i + 1 >= n or shell_src[i + 1] not in ("|", "&")):
+                cl = "".join(buf).strip()
+                if cl:
+                    clauses.append((cl, False))
+                buf.clear()
+                i += 1
+                continue
+            if ch == "&":
+                prev_c = shell_src[i - 1] if i > 0 else ""
+                next_c = shell_src[i + 1] if i + 1 < n else ""
+                if prev_c not in ("&", ">", "<", "|") and next_c not in ("&", ">"):
+                    cl = "".join(buf).strip()
+                    if cl:
+                        clauses.append((cl, True))
+                    buf.clear()
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        clauses.append((tail, False))
+    return clauses
+
+
+def _has_unquoted_stdin_redirect(stage: str) -> bool:
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(stage)
+    while i < n:
+        ch = stage[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d and ch == "<":
+            nxt = stage[i + 1] if i + 1 < n else ""
+            if nxt != "(":
+                return True
+        i += 1
+    return False
+
+
+def _has_unquoted_heredoc_op(stage: str) -> bool:
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(stage)
+    while i < n:
+        ch = stage[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d and stage.startswith("<<", i) and not stage.startswith("<<<", i):
+            return True
+        i += 1
+    return False
+
+
+def _strip_redirections(tokens: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in ("-c", "-m") and i + 1 < n:
+            cleaned.append(tok)
+            cleaned.append(tokens[i + 1])
+            i += 2
+            continue
+        if _REDIR_SELF_RE.fullmatch(tok):
+            i += 1
+            continue
+        if _REDIR_OP_RE.fullmatch(tok):
+            i += 2
+            continue
+        if _REDIR_ATTACHED_RE.fullmatch(tok):
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned
+
+
+def _strip_wrappers_and_keywords(tokens: list[str]) -> list[str]:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].strip("\"'")
+        if tok in _COMPOUND_KEYWORDS or tok == "env" or _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        if tok == "uv" and i + 1 < n and tokens[i + 1].strip("\"'") == "run":
+            i += 2
+            while i < n:
+                utok = tokens[i].strip("\"'")
+                if utok in _UV_RUN_BOOL_FLAGS:
+                    i += 1
+                    continue
+                if utok in _UV_RUN_VAL_FLAGS:
+                    i += 2
+                    continue
+                if utok.startswith(_UV_RUN_VAL_PREFIXES):
+                    i += 1
+                    continue
+                break
+            continue
+        break
+    return tokens[i:]
+
+
+def _is_python_bin(token: str) -> bool:
+    clean_tok = token.strip("\"'")
+    base = Path(clean_tok.replace("\\", "/")).name
+    return bool(_PYTHON_BIN_RE.fullmatch(base))
+
+
+def _find_python_script(tokens: list[str]) -> tuple[str, list[str]] | None:
+    if not tokens:
+        return None
+    first = tokens[0].strip("\"'")
+    if not _is_python_bin(first):
+        if first.lower().endswith(".py"):
+            return first, tokens[1:]
+        return None
+    i = 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].strip("\"'")
+        if tok in ("-W", "-X"):
+            i += 2
+            continue
+        if tok.startswith(("-W", "-X")) and len(tok) > 2:
+            i += 1
+            continue
+        if tok in _PY_STARTUP_FLAGS:
+            i += 1
+            continue
+        if tok in _PY_TERMINAL_OPT_TOKENS:
+            return None
+        if tok.lower().endswith(".py"):
+            return tok, tokens[i + 1 :]
+        return None
+    return None
+
+
+def _inline_python_code(tokens: list[str], stage_str: str, heredoc_bodies: list[str]) -> str:
+    parts: list[str] = []
+    i = 1
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "-c" and i + 1 < n:
+            parts.append(tokens[i + 1].strip("\"'"))
+            break
+        if tok.startswith("-c") and len(tok) > 2:
+            parts.append(tok[2:].strip("\"'"))
+            break
+        i += 1
+    if heredoc_bodies and _has_unquoted_heredoc_op(stage_str):
+        parts.extend(heredoc_bodies)
+    return "\n".join(parts)
+
+
+def _check_detached_background_without_wait(shell_src: str, use_posix: bool) -> str | None:
+    has_wait = False
+    has_detached = False
+    for clause_str, ended_with_bg_amp in _split_shell_clauses_with_bg(shell_src):
+        try:
+            raw_tokens = shlex.split(clause_str, posix=use_posix)
+        except ValueError:
+            raw_tokens = clause_str.split()
+        tokens = _strip_wrappers_and_keywords(_strip_redirections(raw_tokens))
+        if not tokens:
+            continue
+        cmd_name = Path(tokens[0].strip("\"'").replace("\\", "/")).name
+        if cmd_name == "wait":
+            has_wait = True
+        elif cmd_name == "disown" or (ended_with_bg_amp and cmd_name in ("nohup", "setsid")):
+            has_detached = True
+    if has_detached and not has_wait:
+        return (
+            "Execution Governor [shell.detached_background_denied]: Detached background command "
+            "(nohup/setsid ... & or disown) without 'wait' escapes task tracking. "
+            "Use tracked async command execution or append 'wait' in the same command."
+        )
+    return None
+
+
+def check_shell_hang_hazards(
+    cmd: str,
+    *,
+    platform_override: str = "",
+) -> tuple[str, str] | None:
+    """Return `(rule_id, reason)` if `cmd` triggers a universal shell hang/deadlock blocker."""
+    if not cmd.strip():
+        return None
+
+    shell_src, heredoc_bodies = strip_heredoc_bodies(cmd)
+    plat = (
+        platform_override
+        or os.environ.get("EXECUTION_GOVERNOR_PLATFORM")
+        or sys.platform
+    ).strip().lower()
+    use_posix = not plat.startswith("win")
+
+    for segment in _split_shell_segments(shell_src):
+        for stage_idx, stage_str in enumerate(_split_pipeline_stages(segment)):
+            has_stdin = (stage_idx > 0) or _has_unquoted_stdin_redirect(stage_str)
+            try:
+                raw_tokens = shlex.split(stage_str, posix=use_posix)
+            except ValueError:
+                raw_tokens = stage_str.split()
+            tokens = _strip_wrappers_and_keywords(_strip_redirections(raw_tokens))
+            if not tokens:
+                continue
+
+            is_py = _is_python_bin(tokens[0])
+            if is_py and not has_stdin:
+                py_args = [t.strip("\"'") for t in tokens[1:]]
+                if len(py_args) == 0 or all(tok in _PY_REPL_FLAGS for tok in py_args):
+                    return (
+                        "shell.interactive_repl_denied",
+                        "Execution Governor [shell.interactive_repl_denied]: Bare interactive "
+                        "Python REPL without -c, -m, a script path, or stdin redirection hangs "
+                        "indefinitely in non-interactive shells.",
+                    )
+
+            if not has_stdin:
+                py_script = _find_python_script(tokens)
+                if py_script is not None:
+                    script_tok, rem_args = py_script
+                    script_name = Path(script_tok.replace("\\", "/")).name.lower()
+                    is_hook = (
+                        script_name.endswith(("_guard.py", "_router.py", "_hook.py"))
+                        and not script_name.startswith(("test_", "bench_"))
+                    ) or script_name in (
+                        "execution_governor.py",
+                        "shell_hang_guard.py",
+                        "model_stack_router.py",
+                        "governor_hook.py",
+                    )
+                    clean_rem = [a.strip("\"'") for a in rem_args]
+                    if is_hook and not any(arg in _HOOK_NON_BLOCKING_ARGS for arg in clean_rem):
+                        return (
+                            "shell.hook_stdin_hang_denied",
+                            "Execution Governor [shell.hook_stdin_hang_denied]: Hook script "
+                            f"'{script_name}' invoked with open stdin blocks on sys.stdin.read(). "
+                            "Pass '--self-test', '--help', a subcommand, or redirect stdin ('< /dev/null').",
+                        )
+
+            if plat.startswith("darwin") and is_py:
+                code_text = _inline_python_code(tokens, stage_str, heredoc_bodies)
+                if code_text and _POLARS_WORD_RE.search(code_text) and _FORK_CALL_RE.search(code_text):
+                    return (
+                        "shell.macos_polars_fork_denied",
+                        "Execution Governor [shell.macos_polars_fork_denied]: macOS fork + Polars "
+                        "deadlock hazard: multiprocessing 'fork' context deadlocks Polars/Rayon "
+                        "threadpools on darwin. Use get_context('spawn') or isolated subprocesses.",
+                    )
+
+    detach_reason = _check_detached_background_without_wait(shell_src, use_posix)
+    if detach_reason is not None:
+        return ("shell.detached_background_denied", detach_reason)
+
+    return None
+
+
+def _tokenize_clause(clause: str) -> list[str]:
+    try:
+        return shlex.split(clause, posix=True)
+    except ValueError:
+        return clause.split()
+
+
+def _unwrap_reserve_run(tokens: list[str]) -> list[str] | None:
+    if not tokens or "--" not in tokens:
+        return None
+    sep_idx = tokens.index("--")
+    if sep_idx + 1 >= len(tokens):
+        return None
+    head = [t.strip("\"'") for t in tokens[:sep_idx]]
+    base0 = Path(head[0].replace("\\", "/")).name.lower()
+    if base0 in ("execution-governor", "execution_governor", "governor_hook.py"):
+        if "reserve" in head[1:] and "run" in head[1:]:
+            return tokens[sep_idx + 1 :]
+        return None
+    if base0 == "heavy_reservation.py":
+        if "run" in head[1:]:
+            return tokens[sep_idx + 1 :]
+        return None
+    if _is_python_bin(head[0]):
+        i = 1
+        while i < len(head):
+            tok = head[i]
+            if tok in ("-W", "-X"):
+                i += 2
+                continue
+            if tok.startswith(("-W", "-X")) and len(tok) > 2:
+                i += 1
+                continue
+            if tok in _PY_STARTUP_FLAGS:
+                i += 1
+                continue
+            if tok == "-m" and i + 1 < len(head):
+                mod = head[i + 1].lower()
+                rem = head[i + 2 :]
+                if mod in ("execution_governor", "execution_governor.cli") and "reserve" in rem and "run" in rem:
+                    return tokens[sep_idx + 1 :]
+                return None
+            script_name = Path(tok.replace("\\", "/")).name.lower()
+            rem = head[i + 1 :]
+            if script_name == "governor_hook.py" and "reserve" in rem and "run" in rem:
+                return tokens[sep_idx + 1 :]
+            if script_name == "heavy_reservation.py" and "run" in rem:
+                return tokens[sep_idx + 1 :]
+            return None
+    return None
+
+
+def unwrap_runner_tokens(tokens: list[str]) -> tuple[list[str], bool]:
+    """Iteratively unwrap env/keywords, `uv run [--flags]`, and `reserve run ... --` wrappers.
+
+    Returns `(inner_tokens, saw_uv_run)`.
+    """
+    cur = list(tokens)
+    saw_uv_run = False
+    while cur:
+        prev = cur
+        # Strip leading compound keywords, `env`, and `KEY=VAL` assignments.
+        i = 0
+        while i < len(cur):
+            tok = cur[i].strip("\"'")
+            if tok in _COMPOUND_KEYWORDS or tok == "env" or _ENV_ASSIGN_RE.match(tok):
+                i += 1
+                continue
+            break
+        cur = cur[i:]
+        if not cur:
+            break
+
+        # Unwrap `uv run [--flags] [--] <inner...>`.
+        if Path(cur[0].strip("\"'").replace("\\", "/")).name.lower() == "uv" and len(cur) >= 2 and cur[1].strip("\"'") == "run":
+            saw_uv_run = True
+            j = 2
+            while j < len(cur):
+                utok = cur[j].strip("\"'")
+                if utok == "--":
+                    j += 1
+                    break
+                if utok in _UV_RUN_BOOL_FLAGS:
+                    j += 1
+                    continue
+                if utok in _UV_RUN_VAL_FLAGS:
+                    j += 2
+                    continue
+                if utok.startswith(_UV_RUN_VAL_PREFIXES):
+                    j += 1
+                    continue
+                break
+            cur = cur[j:]
+            continue
+
+        # Unwrap `reserve run [opts] -- <child...>`.
+        unwrapped = _unwrap_reserve_run(cur)
+        if unwrapped is not None:
+            cur = unwrapped
+            continue
+
+        if cur == prev:
+            break
+    return cur, saw_uv_run
+
+
+def is_python_command(shell_src: str) -> bool:
+    """Return True if any shell clause invokes Python, pytest, or `uv run` (including inside `reserve run`)."""
+    clauses, _ = _split_shell_clauses(shell_src)
+    for cl in clauses:
+        toks, saw_uv_run = unwrap_runner_tokens(_tokenize_clause(cl))
+        if saw_uv_run:
+            return True
+        if not toks:
+            continue
+        base = Path(toks[0].strip("\"'").replace("\\", "/")).name.lower()
+        if _PYTHON_BIN_RE.fullmatch(base) or base == "pytest" or base.endswith(".py"):
+            return True
+    return False
+
+
+def check_forbid_force_flags(
+    cmd: str,
+    cfg: HarnessConfig,
+    last_user_input: str,
+) -> str | None:
+    """Block configured blind rebuild flags on heavy commands unless `[allow-force-rebuild]` is present."""
+    if "[allow-force-rebuild]" in last_user_input.lower():
+        return None
+    if not cfg.forbid_force_flags or not matches_heavy_command(cmd, cfg):
+        return None
+    forbid_set = {f.strip() for f in cfg.forbid_force_flags if f.strip()}
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    toks = _tokenize_clause(shell_src)
+    hits = [t for t in toks if t in forbid_set or any(t.startswith(f + "=") for f in forbid_set)]
+    if hits:
+        return (
+            f"Execution Governor [artifact.force_flag_denied]: Forbidden rebuild flag(s) {hits} on "
+            "heavy command. Rerun only affected targets or pass [allow-force-rebuild] in the user turn."
+        )
+    return None
+
+
+def _strip_dot_slash_prefix(path_str: str) -> str:
+    s = path_str.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _matches_protected_dir(raw_target: str, root: Path, norm_protected: Sequence[str]) -> str | None:
+    tg = raw_target.strip()
+    if not tg:
+        return None
+    try:
+        root_res = root.resolve()
+        raw_p = Path(tg.replace("\\", "/")).expanduser()
+        tg_res = raw_p.resolve() if raw_p.is_absolute() else (root_res / raw_p).resolve()
+    except OSError:
+        return None
+
+    rel_inside_root: str | None
+    try:
+        rel_inside_root = tg_res.relative_to(root_res).as_posix()
+    except ValueError:
+        rel_inside_root = None
+
+    if rel_inside_root is not None and rel_inside_root != ".":
+        low_rel = rel_inside_root.lower()
+        if low_rel == "tests" or low_rel.startswith("tests/") or "/tests/" in low_rel:
+            return None
+        if any(marker in low_rel for marker in _SCRATCH_MARKERS):
+            return None
+
+    for pdir in norm_protected:
+        pdir_res = (root_res / pdir).resolve()
+        if tg_res == pdir_res or pdir_res in tg_res.parents or tg_res in pdir_res.parents:
+            return pdir
+    return None
+
+
+def _extract_rmtree_targets(code: str) -> list[str]:
+    targets: list[str] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return [m.group(1) for m in _RMTREE_ARG_RE.finditer(code)]
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_rmtree = (isinstance(fn, ast.Attribute) and fn.attr == "rmtree") or (
+            isinstance(fn, ast.Name) and fn.id == "rmtree"
+        )
+        if not is_rmtree or not node.args:
+            continue
+        arg0 = node.args[0]
+        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+            targets.append(arg0.value)
+        elif (
+            isinstance(arg0, ast.Call)
+            and arg0.args
+            and isinstance(arg0.args[0], ast.Constant)
+            and isinstance(arg0.args[0].value, str)
+        ):
+            targets.append(arg0.args[0].value)
+        elif isinstance(arg0, ast.BinOp) and isinstance(arg0.op, ast.Div):
+            # Reconstruct Path("artifacts") / "run1" style chains
+            parts: list[str] = []
+            cur: ast.AST = arg0
+            while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+                if isinstance(cur.right, ast.Constant) and isinstance(cur.right.value, str):
+                    parts.append(cur.right.value)
+                cur = cur.left
+            if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+                parts.append(cur.value)
+            elif (
+                isinstance(cur, ast.Call)
+                and cur.args
+                and isinstance(cur.args[0], ast.Constant)
+                and isinstance(cur.args[0].value, str)
+            ):
+                parts.append(cur.args[0].value)
+            if parts:
+                targets.append("/".join(reversed(parts)))
+    return targets
+
+
+def check_protected_dir_delete_cmd(
+    cmd: str,
+    root: Path,
+    cfg: HarnessConfig,
+    last_user_input: str,
+) -> str | None:
+    """Block `rm -r`/`rm -rf` and inline `shutil.rmtree` targeting `cfg.protected_output_dirs`."""
+    if "[allow-force-rebuild]" in last_user_input.lower():
+        return None
+    norm_protected = [d.replace("\\", "/").strip("/") for d in cfg.protected_output_dirs if d.strip()]
+    if not norm_protected:
+        return None
+
+    shell_src, heredoc_bodies = strip_heredoc_bodies(cmd)
+    clauses, _ = _split_shell_clauses(shell_src)
+
+    for cl in clauses:
+        toks = _strip_wrappers_and_keywords(_tokenize_clause(cl))
+        if not toks:
+            continue
+        base = Path(toks[0].replace("\\", "/")).name
+        if base == "rm":
+            is_recursive = False
+            targets: list[str] = []
+            after_dd = False
+            for tok in toks[1:]:
+                if not after_dd and tok == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and tok.startswith("-"):
+                    if tok == "--recursive" or (not tok.startswith("--") and ("r" in tok[1:] or "R" in tok[1:])):
+                        is_recursive = True
+                    continue
+                targets.append(tok)
+            if is_recursive:
+                for tg in targets:
+                    hit = _matches_protected_dir(tg, root, norm_protected)
+                    if hit is not None:
+                        return (
+                            f"Execution Governor [artifact.protected_dir_delete_denied]: Recursive `rm` "
+                            f"targeting protected output directory '{tg}' (matches '{hit}') is denied. "
+                            "Quarantine to `_to_delete_<date>` or pass [allow-force-rebuild]."
+                        )
+
+        if _is_python_bin(toks[0]):
+            code_text = _inline_python_code(toks, cl, heredoc_bodies)
+            if code_text and "rmtree" in code_text:
+                for tg in _extract_rmtree_targets(code_text):
+                    hit = _matches_protected_dir(tg, root, norm_protected)
+                    if hit is not None:
+                        return (
+                            f"Execution Governor [artifact.protected_dir_delete_denied]: Inline "
+                            f"`shutil.rmtree` targeting protected directory '{tg}' (matches '{hit}') "
+                            "is denied. Quarantine failed runs or pass [allow-force-rebuild]."
+                        )
+    return None
+
+
+def _has_rmtree_in_finally(code: str) -> bool:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        finally_indent: int | None = None
+        for raw_line in code.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" \t"))
+            m_fin = _FINALLY_LINE_RE.match(raw_line)
+            if m_fin:
+                finally_indent = len(m_fin.group(1))
+                continue
+            if finally_indent is not None:
+                if indent <= finally_indent:
+                    finally_indent = None
+                elif _RMTREE_CALL_RE.search(stripped):
+                    return True
+        return False
+
+    try_types: tuple[type[ast.AST], ...] = (ast.Try,)
+    try_star: Any = getattr(ast, "TryStar", None)
+    if try_star is not None:
+        try_types = (ast.Try, try_star)
+
+    for node in ast.walk(tree):
+        if isinstance(node, try_types) and getattr(node, "finalbody", None):
+            for stmt in node.finalbody:  # type: ignore[attr-defined]
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Call):
+                        fn = sub.func
+                        if isinstance(fn, ast.Attribute) and fn.attr == "rmtree":
+                            return True
+                        if isinstance(fn, ast.Name) and fn.id == "rmtree":
+                            return True
+    return False
+
+
+def check_protected_dir_delete_edit(
+    target_path: str,
+    written_text: str,
+    root: Path,
+    cfg: HarnessConfig,
+    last_user_input: str,
+) -> str | None:
+    """Block `shutil.rmtree` inside `finally:` or targeting protected dirs in non-`tests/` `.py` edits."""
+    if not target_path or not written_text:
+        return None
+    norm = target_path.replace("\\", "/")
+    try:
+        root_res = root.resolve()
+        p = Path(norm).expanduser()
+        resolved_p = p.resolve() if p.is_absolute() else (root_res / p).resolve()
+        norm_check = resolved_p.relative_to(root_res).as_posix()
+    except (OSError, ValueError):
+        norm_check = _strip_dot_slash_prefix(norm)
+
+    if not norm_check.endswith(".py"):
+        return None
+    if norm_check == "tests" or norm_check.startswith("tests/") or "/tests/" in norm_check:
+        return None
+
+    if _has_rmtree_in_finally(written_text):
+        return (
+            f"Execution Governor [artifact.protected_dir_delete_denied]: `shutil.rmtree` inside a "
+            f"`finally:` block in '{norm_check}' is denied. Write to a sibling `.tmp` path and "
+            "atomically rename on success instead of deleting outputs in `finally:`."
+        )
+
+    if "[allow-force-rebuild]" not in last_user_input.lower() and "rmtree" in written_text:
+        norm_protected = [d.replace("\\", "/").strip("/") for d in cfg.protected_output_dirs if d.strip()]
+        for tg in _extract_rmtree_targets(written_text):
+            hit = _matches_protected_dir(tg, root, norm_protected)
+            if hit is not None:
+                return (
+                    f"Execution Governor [artifact.protected_dir_delete_denied]: `shutil.rmtree` "
+                    f"targeting protected output directory '{tg}' (matches '{hit}') in '{norm_check}' "
+                    "is denied."
+                )
+    return None
+
+
+def check_inline_outcome_sweep(cmd: str, cfg: HarnessConfig) -> str | None:
+    """Block inline/temp Python sweeps over `cfg.frozen_eval_metrics` without `# outcome-freeze-benchmark:`."""
+    metrics = [m.strip() for m in cfg.frozen_eval_metrics if m.strip()]
+    if not metrics or "# outcome-freeze-benchmark:" in cmd:
+        return None
+    if not _INLINE_PY_RE.search(cmd):
+        return None
+
+    tmp_prefix = tempfile.gettempdir().replace("\\", "/")
+    norm_cmd = cmd.replace("\\", "/")
+    is_inline_or_tmp = (
+        re.search(r"(?:\s-c\b|<<|/tmp/)", norm_cmd) is not None
+        or (bool(tmp_prefix) and tmp_prefix in norm_cmd)
+    )
+    if not is_inline_or_tmp:
+        return None
+
+    metric_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in metrics) + r")\b")
+    if not metric_re.search(cmd):
+        return None
+
+    has_loop = bool(_FOR_LOOP_RE.search(cmd))
+    eval_calls = len(_EVAL_CALL_RE.findall(cmd))
+    if has_loop or eval_calls >= 3:
+        return (
+            f"Execution Governor [budget.inline_outcome_sweep_denied]: Inline or temporary Python "
+            f"sweep over frozen evaluation metric(s) {metrics} is denied. Fit inside registered "
+            "modules or tag a single frozen check with `# outcome-freeze-benchmark:`."
+        )
+    return None
+
+
+def _extract_row_text(row: dict[str, Any]) -> str:
+    content = row.get("content")
+    if isinstance(content, str):
+        return content
+    msg = row.get("message")
+    if isinstance(msg, dict):
+        mc = msg.get("content")
+        if isinstance(mc, str):
+            return mc
+        if isinstance(mc, list):
+            return "\n".join(
+                str(b.get("text") or "") for b in mc if isinstance(b, dict) and b.get("type") == "text"
+            )
+    return ""
+
+
+def _extract_tool_calls(row: dict[str, Any]) -> list[tuple[str, Any]]:
+    calls: list[tuple[str, Any]] = []
+    for key in ("tool_calls", "toolCalls"):
+        tc_list = row.get(key)
+        if isinstance(tc_list, list):
+            for tc in tc_list:
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str):
+                    calls.append((tc["name"], tc.get("args") if "args" in tc else tc.get("input")))
+    msg = row.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+        for blk in msg["content"]:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use" and isinstance(blk.get("name"), str):
+                calls.append((blk["name"], blk.get("input")))
+    return calls
+
+
+def _extract_cmd_str(args: Any) -> str:
+    if isinstance(args, dict):
+        return str(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+    if isinstance(args, str):
+        return args
+    return ""
+
+
+def _is_verification_cmd(cmd: str) -> bool:
+    return any(kw in cmd for kw in _VERIFY_KEYWORDS)
+
+
+def _read_head_and_tail(path: Path, max_bytes: int = _TRANSCRIPT_TAIL_BYTES) -> tuple[str, str, bool]:
+    size = path.stat().st_size
+    is_truncated = size > max_bytes
+    with path.open("rb") as fh:
+        head_raw = fh.read(min(size, 16_384))
+        if is_truncated:
+            fh.seek(size - max_bytes)
+            tail_raw = fh.read(max_bytes)
+            nl = tail_raw.find(b"\n")
+            if nl != -1:
+                tail_raw = tail_raw[nl + 1 :]
+        else:
+            fh.seek(0)
+            tail_raw = fh.read()
+    return (
+        head_raw.decode("utf-8", errors="replace"),
+        tail_raw.decode("utf-8", errors="replace"),
+        is_truncated,
+    )
+
+
+def _scan_board_ts_from_lines(lines: Sequence[str]) -> float | None:
+    board_ts: float | None = None
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("type") or "")
+        role = str(row.get("role") or "")
+        row_ts = parse_epoch_or_iso(row.get("created_at") or row.get("timestamp"))
+        if row_ts is None:
+            continue
+        if rtype in ("USER_INPUT", "SYSTEM_MESSAGE", "user") or role == "user":
+            txt = _extract_row_text(row)
+            is_bg = ("Task id " in txt and "finished with result" in txt) or ("background task" in txt.lower())
+            if _MENTION_RE.search(txt) and not is_bg:
+                board_ts = row_ts
+        elif rtype in ("PLANNER_RESPONSE", "assistant") or role == "assistant":
+            for tc_name, _tc_args in _extract_tool_calls(row):
+                if tc_name in ("post_message", "SendMessage"):
+                    board_ts = row_ts
+    return board_ts
+
+
+def check_solo_loop_breaker(
+    cmd: str,
+    transcript_path: str,
+    cfg: HarnessConfig,
+    now_dt: dt.datetime,
+) -> str | None:
+    """Break runaway worker probe loops with no file edits or board syncs across Antigravity/Claude Code."""
+    if not transcript_path:
+        return None
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not is_python_command(shell_src) or _is_verification_cmd(cmd):
+        return None
+
+    tpath = Path(transcript_path).expanduser()
+    if not tpath.is_file():
+        return None
+
+    try:
+        head_text, tail_text, is_truncated = _read_head_and_tail(tpath)
+    except OSError:
+        return None
+
+    if not (_SWARM_MARKER_RE.search(head_text) or _SWARM_MARKER_RE.search(tail_text)):
+        return None
+
+    board_ts: float | None = _scan_board_ts_from_lines(head_text.splitlines()) if is_truncated else None
+    probes_since_board = 0
+    unedited_probes = 0
+
+    for line in tail_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+
+        rtype = str(row.get("type") or "")
+        role = str(row.get("role") or "")
+        row_ts = parse_epoch_or_iso(row.get("created_at") or row.get("timestamp"))
+
+        if rtype in ("USER_INPUT", "SYSTEM_MESSAGE", "user") or role == "user":
+            txt = _extract_row_text(row)
+            is_bg = ("Task id " in txt and "finished with result" in txt) or ("background task" in txt.lower())
+            if _MENTION_RE.search(txt) and not is_bg:
+                if row_ts is not None:
+                    board_ts = row_ts
+                probes_since_board = 0
+                unedited_probes = 0
+            continue
+
+        if rtype in ("PLANNER_RESPONSE", "assistant") or role == "assistant":
+            for tc_name, tc_args in _extract_tool_calls(row):
+                if tc_name in ("post_message", "SendMessage"):
+                    if row_ts is not None:
+                        board_ts = row_ts
+                    probes_since_board = 0
+                    unedited_probes = 0
+                elif tc_name in _EDIT_TOOL_NAMES:
+                    unedited_probes = 0
+                elif tc_name in _COMMAND_TOOL_NAMES:
+                    tc_cmd = _extract_cmd_str(tc_args)
+                    tc_shell, _ = strip_heredoc_bodies(tc_cmd)
+                    if is_python_command(tc_shell) and not _is_verification_cmd(tc_cmd):
+                        probes_since_board += 1
+                        unedited_probes += 1
+
+    if unedited_probes >= cfg.max_worker_unedited_probes:
+        return (
+            f"Execution Governor [solo_loop.circuit_breaker]: {unedited_probes} consecutive unedited "
+            f"Python probe calls ran without a file edit or board sync (cap: "
+            f"{cfg.max_worker_unedited_probes}). Stop probing and report findings on the board."
+        )
+
+    now_epoch = now_dt.timestamp()
+    if board_ts is not None and (now_epoch - board_ts) > float(cfg.max_worker_solo_seconds):
+        elapsed_min = (now_epoch - board_ts) / 60.0
+        cap_min = cfg.max_worker_solo_seconds / 60.0
+        return (
+            f"Execution Governor [solo_loop.circuit_breaker]: {elapsed_min:.1f} min elapsed "
+            f"(> {cap_min:.0f} min) since the last board sync ({probes_since_board} probes in tail). "
+            "Post a status/finding update before running further probes."
+        )
+
+    return None
+
+
+def inject_required_env(cmd: str, cfg: HarnessConfig) -> str | None:
+    """Inject missing `cfg.required_env` assignments onto Python/pytest/`uv run` shell commands."""
+    if not cfg.required_env:
+        return None
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not is_python_command(shell_src):
+        return None
+
+    missing: list[tuple[str, str]] = []
+    for k, v in cfg.required_env:
+        key = k.strip()
+        if not key:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(key)}=", shell_src) is None:
+            missing.append((key, v))
+    if not missing:
+        return None
+
+    assign_str = " ".join(f"{k}={shlex.quote(v)}" for k, v in missing)
+    _, is_compound = _split_shell_clauses(shell_src)
+    stripped_cmd = cmd.lstrip()
+    if stripped_cmd.startswith("#"):
+        return f"export {assign_str}\n{stripped_cmd}"
+    if is_compound:
+        return f"export {assign_str} && {stripped_cmd}"
+    return f"{assign_str} {stripped_cmd}"
