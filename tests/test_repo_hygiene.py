@@ -1,6 +1,7 @@
-"""Repository IP, path, formatting, SVG geometry, and 34-file layout firewall tests."""
+"""Repository IP, path, formatting, SVG geometry, and 35-file layout firewall tests."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -36,6 +37,7 @@ EXPECTED_FILES: frozenset[str] = frozenset(
         "src/execution_governor/cli.py",
         "src/execution_governor/config.py",
         "src/execution_governor/preflight.py",
+        "src/execution_governor/py.typed",
         "src/execution_governor/schedule.py",
         "src/execution_governor/shell_safety.py",
         "tests/__init__.py",
@@ -119,8 +121,8 @@ def _repo_files() -> list[Path]:
 
 
 class TestRepoHygiene(unittest.TestCase):
-    def test_exact_34_file_layout(self) -> None:
-        self.assertEqual(len(EXPECTED_FILES), 34)
+    def test_exact_35_file_layout(self) -> None:
+        self.assertEqual(len(EXPECTED_FILES), 35)
         actual = {p.relative_to(REPO_ROOT).as_posix() for p in _repo_files()}
         self.assertEqual(actual, EXPECTED_FILES)
 
@@ -181,6 +183,48 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("```mermaid", readme)
         self.assertIn("| Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |", readme)
         self.assertNotIn("Pending measurement", readme)
+
+    def test_plugin_and_hooks_json_antigravity_wire_schema(self) -> None:
+        allowed_plugin_keys = {
+            "name",
+            "displayName",
+            "version",
+            "description",
+            "author",
+            "repository",
+            "homepage",
+            "logo",
+            "suggestedPrompts",
+            "disabled",
+        }
+        plugin_data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(set(plugin_data.keys()).issubset(allowed_plugin_keys))
+        self.assertEqual(plugin_data["name"], "execution-governor")
+        self.assertEqual(plugin_data["displayName"], "Execution Governor")
+        self.assertEqual(len(plugin_data["suggestedPrompts"]), 3)
+        self.assertTrue((REPO_ROOT / plugin_data["logo"]).is_file())
+
+        hooks_data = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(hooks_data.keys()), ["execution-governor"])
+        spec = hooks_data["execution-governor"]
+
+        for event in ("PreToolUse", "PostToolUse"):
+            entries = spec[event]
+            self.assertIsInstance(entries, list)
+            self.assertGreaterEqual(len(entries), 1)
+            for entry in entries:
+                self.assertIn("matcher", entry)
+                self.assertIn("hooks", entry)
+
+        for event in ("PreInvocation", "Stop"):
+            entries = spec[event]
+            self.assertIsInstance(entries, list)
+            self.assertGreaterEqual(len(entries), 1)
+            for entry in entries:
+                self.assertEqual(entry["type"], "command")
+                self.assertEqual(entry["command"], "python3 ./hooks/governor_hook.py")
+                self.assertNotIn("matcher", entry)
+                self.assertNotIn("hooks", entry)
 
 
 if __name__ == "__main__":

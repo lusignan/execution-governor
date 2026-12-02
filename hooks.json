@@ -2,13 +2,9 @@
   "execution-governor": {
     "PreInvocation": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./hooks/governor_hook.py",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "python3 ./hooks/governor_hook.py",
+        "timeout": 10
       }
     ],
     "PreToolUse": [
@@ -37,13 +33,9 @@
     ],
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./hooks/governor_hook.py",
-            "timeout": 10
-          }
-        ]
+        "type": "command",
+        "command": "python3 ./hooks/governor_hook.py",
+        "timeout": 10
       }
     ]
   }
