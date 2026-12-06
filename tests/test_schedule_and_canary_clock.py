@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from tests.helpers import (
@@ -17,8 +19,14 @@ from tests.helpers import (
 
 # isort: split
 from execution_governor.adapters import decide, explain_decision
+from execution_governor.cli import main
 from execution_governor.preflight import compute_tree_digest
-from execution_governor.schedule import read_roadmap_clock, reset_roadmap_clock
+from execution_governor.schedule import (
+    read_ratchet_state,
+    read_roadmap_clock,
+    record_ratchet_outcome,
+    reset_roadmap_clock,
+)
 
 
 class TestScheduleAndCanaryClock(unittest.TestCase):
@@ -304,6 +312,96 @@ class TestScheduleAndCanaryClock(unittest.TestCase):
             ):
                 d_dl = explain_decision(agy_cmd_payload(wrapped_post_dl, repo), now=after_dl)
                 self.assertEqual(d_dl.rule_id, "budget.cutoff_exceeded", wrapped_post_dl)
+
+    def test_ratchet_outcome_persistence_stall_breaker_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_governed_repo(Path(tmp) / "repo", {"max_ratchet_discards": 3})
+            (repo / "src").mkdir()
+            (repo / "src" / "m.py").write_text("x = 1\n", encoding="utf-8")
+            t0 = dt.datetime(2026, 11, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+            digest = compute_tree_digest(repo, ["src/**/*.py", "configs/**/*.toml"])
+            (repo / ".agents" / "state" / "preflight_receipt.json").write_text(
+                json.dumps(
+                    {"status": "PASS", "passed": True, "tree_digest": digest, "timestamp_epoch": t0.timestamp()}
+                ),
+                encoding="utf-8",
+            )
+
+            heavy_cmd = (
+                "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 POLARS_MAX_THREADS=1 PYTHONHASHSEED=0 "
+                "python3 train_stage.py --units 1"
+            )
+
+            with self.assertRaises(ValueError):
+                record_ratchet_outcome(repo, "invalid-status")
+
+            # Two discards (< ceiling 3) still permit heavy compute.
+            s1 = record_ratchet_outcome(repo, "discard", metric=0.51, note="trial 1", now_dt=t0)
+            s2 = record_ratchet_outcome(repo, "discard", metric=0.52, note="trial 2", now_dt=t0)
+            self.assertEqual(s1["consecutive_discards"], 1)
+            self.assertEqual(s2["consecutive_discards"], 2)
+            self.assertEqual(explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0).action, "allow")
+
+            # Third discard via CLI reaches ceiling (3) and triggers ratchet stall breaker.
+            buf_cli = io.StringIO()
+            with redirect_stdout(buf_cli):
+                rc = main(
+                    [
+                        "record-ratchet",
+                        "--status",
+                        "discard",
+                        "--metric",
+                        "0.53",
+                        "--note",
+                        "trial 3",
+                        "--cwd",
+                        str(repo),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cli_state = json.loads(buf_cli.getvalue())
+            self.assertEqual(cli_state["consecutive_discards"], 3)
+            self.assertEqual(cli_state["total_discards"], 3)
+
+            persisted = read_ratchet_state(repo)
+            self.assertIsNotNone(persisted)
+            assert persisted is not None
+            self.assertEqual(persisted["consecutive_discards"], 3)
+
+            d_stall = explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0)
+            self.assertEqual(d_stall.rule_id, "ratchet.stall_human_review_required")
+            self.assertEqual(d_stall.wire_response.get("decision"), "deny")
+
+            # Non-heavy commands remain allowed while ratchet is stalled.
+            d_non_heavy = explain_decision(agy_cmd_payload("git status --short", repo), now=t0)
+            self.assertEqual(d_non_heavy.action, "allow")
+
+            # [allow-ratchet] overrides stall breaker for an authorized turn.
+            d_override = explain_decision(
+                agy_cmd_payload(heavy_cmd, repo, last_user_input="[allow-ratchet] try one more"),
+                now=t0,
+            )
+            self.assertEqual(d_override.action, "allow")
+
+            # Recording a `keep` resets consecutive_discards and unblocks heavy compute.
+            kept = record_ratchet_outcome(repo, "keep", metric=0.41, note="new best", now_dt=t0)
+            self.assertEqual(kept["consecutive_discards"], 0)
+            self.assertEqual(kept["last_kept_metric"], 0.41)
+            self.assertEqual(explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0).action, "allow")
+
+            # Stall again, then unblock via `record-ratchet --status reset`.
+            for idx in range(3):
+                record_ratchet_outcome(repo, "discard", note=f"d{idx}", now_dt=t0)
+            self.assertEqual(
+                explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0).rule_id,
+                "ratchet.stall_human_review_required",
+            )
+            buf_rst = io.StringIO()
+            with redirect_stdout(buf_rst):
+                rc_rst = main(["record-ratchet", "--status", "reset", "--note", "reviewed", "--cwd", str(repo)])
+            self.assertEqual(rc_rst, 0)
+            self.assertEqual(json.loads(buf_rst.getvalue())["consecutive_discards"], 0)
+            self.assertEqual(explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0).action, "allow")
 
 
 if __name__ == "__main__":

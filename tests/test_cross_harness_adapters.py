@@ -12,11 +12,12 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import REPO_ROOT, agy_cmd_payload, cc_cmd_payload, make_governed_repo, make_linked_worktree
 
 # isort: split
-from execution_governor.adapters import decide, explain_decision
+from execution_governor.adapters import decide, detect_harness, explain_decision, resolve_transcript_path
 from execution_governor.cli import main
 from execution_governor.config import (
     HarnessConfig,
@@ -37,6 +38,9 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
                     {
                         "authorized_cores": True,
                         "max_group_rss_gib": False,
+                        "max_ratchet_discards": True,
+                        "require_heavy_log_redirect": "yes",
+                        "isolate_worktree_ports": 1,
                         "unknown_knob": 42,
                         "watched_source_globs": ["src/**/*.py"],
                     }
@@ -46,11 +50,17 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
             cfg = load_harness_config_files([cfg_file], workspace_root=Path(tmp))
             self.assertEqual(cfg.authorized_cores, 4)
             self.assertEqual(cfg.max_group_rss_gib, 8.0)
+            self.assertEqual(cfg.max_ratchet_discards, 0)
+            self.assertFalse(cfg.require_heavy_log_redirect)
+            self.assertFalse(cfg.isolate_worktree_ports)
             self.assertEqual(cfg.watched_source_globs, ("src/**/*.py",))
             warnings_joined = "\n".join(cfg.config_warnings)
             self.assertIn("unknown key 'unknown_knob'", warnings_joined)
             self.assertIn("invalid value for 'authorized_cores'", warnings_joined)
             self.assertIn("invalid value for 'max_group_rss_gib'", warnings_joined)
+            self.assertIn("invalid value for 'max_ratchet_discards'", warnings_joined)
+            self.assertIn("invalid value for 'require_heavy_log_redirect'", warnings_joined)
+            self.assertIn("invalid value for 'isolate_worktree_ports'", warnings_joined)
 
     def test_linked_worktree_inherits_and_layers_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,7 +177,7 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
         with redirect_stdout(buf_ver):
             rc_ver = main(["--version"])
         self.assertEqual(rc_ver, 0)
-        self.assertIn("0.1.0", buf_ver.getvalue())
+        self.assertIn("0.2.0", buf_ver.getvalue())
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_governed_repo(Path(tmp) / "repo")
@@ -199,6 +209,24 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
             self.assertEqual(parsed_exp["rule_id"], "shell.interactive_repl_denied")
 
             # Direct hook subprocess invocation via piped stdin (never open stdin).
+            d_eut_hang = explain_decision(agy_cmd_payload("python3 hooks/eutectic_hook.py", repo))
+            self.assertEqual(d_eut_hang.rule_id, "shell.hook_stdin_hang_denied")
+            d_eut_ok = explain_decision(agy_cmd_payload("python3 hooks/eutectic_hook.py --self-test", repo))
+            self.assertNotEqual(d_eut_ok.rule_id, "shell.hook_stdin_hang_denied")
+
+            d_sd_hang = explain_decision(
+                agy_cmd_payload("python3 plugins/eutectic/hooks/suite_dispatch.py", repo)
+            )
+            self.assertEqual(d_sd_hang.rule_id, "shell.hook_stdin_hang_denied")
+            for sd_ok_cmd in (
+                "python3 plugins/eutectic/hooks/suite_dispatch.py --self-test",
+                "python3 plugins/eutectic/hooks/suite_dispatch.py --help",
+                "python3 plugins/eutectic/hooks/suite_dispatch.py --version",
+                "python3 plugins/eutectic/hooks/suite_dispatch.py < /dev/null",
+            ):
+                d_sd_ok = explain_decision(agy_cmd_payload(sd_ok_cmd, repo))
+                self.assertNotEqual(d_sd_ok.rule_id, "shell.hook_stdin_hang_denied", sd_ok_cmd)
+
             hook_path = REPO_ROOT / "hooks" / "governor_hook.py"
             proc = subprocess.run(
                 [sys.executable, str(hook_path)],
@@ -298,6 +326,245 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
                 rc_clk = main(["clock", "status", "--root", str(repo), "--json"])
             self.assertEqual(rc_clk, 0)
             self.assertIn("[HARNESS CLOCK]", json.loads(buf_clk.getvalue())["banner"])
+
+    def test_resolve_transcript_path_direct_and_brain_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            direct_agent = tmp_dir / "agent_tr.jsonl"
+            direct_agent.write_text("{}\n", encoding="utf-8")
+            direct_std = tmp_dir / "std_tr.jsonl"
+            direct_std.write_text("{}\n", encoding="utf-8")
+
+            # Precedence: agentTranscriptPath beats transcriptPath when both exist.
+            self.assertEqual(
+                resolve_transcript_path(
+                    {"agentTranscriptPath": str(direct_agent), "transcriptPath": str(direct_std)}
+                ),
+                str(direct_agent),
+            )
+            self.assertEqual(
+                resolve_transcript_path({"agent_transcript_path": str(direct_agent)}),
+                str(direct_agent),
+            )
+
+            # Brain directory fallback via GOVERNOR_BRAIN_DIR, EUTECTIC_BRAIN_DIR, and MODEL_ROUTER_BRAIN_DIR.
+            brain_gov = tmp_dir / "brain_gov"
+            brain_eut = tmp_dir / "brain_eut"
+            brain_mr = tmp_dir / "brain_mr"
+            logs_compact = brain_gov / "conv-123" / ".system_generated" / "logs"
+            logs_compact.mkdir(parents=True)
+            tr_compact = logs_compact / "transcript.jsonl"
+            tr_full = logs_compact / "transcript_full.jsonl"
+            tr_full.write_text("{}\n", encoding="utf-8")
+
+            logs_eut = brain_eut / "sess-eut" / ".system_generated" / "logs"
+            logs_eut.mkdir(parents=True)
+            tr_eut = logs_eut / "transcript.jsonl"
+            tr_eut.write_text("{}\n", encoding="utf-8")
+
+            logs_mr = brain_mr / "sess-456" / ".system_generated" / "logs"
+            logs_mr.mkdir(parents=True)
+            tr_mr = logs_mr / "transcript.jsonl"
+            tr_mr.write_text("{}\n", encoding="utf-8")
+
+            # Also seed sess-eut in brain_mr to verify EUTECTIC_BRAIN_DIR takes precedence over MODEL_ROUTER_BRAIN_DIR.
+            logs_mr_shadow = brain_mr / "sess-eut" / ".system_generated" / "logs"
+            logs_mr_shadow.mkdir(parents=True)
+            (logs_mr_shadow / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GOVERNOR_BRAIN_DIR": str(brain_gov),
+                    "EUTECTIC_BRAIN_DIR": str(brain_eut),
+                    "MODEL_ROUTER_BRAIN_DIR": str(brain_mr),
+                },
+                clear=False,
+            ):
+                # Falls back to transcript_full.jsonl when transcript.jsonl is absent.
+                self.assertEqual(
+                    resolve_transcript_path({"conversationId": "conv-123"}),
+                    str(tr_full),
+                )
+                # Prefers transcript.jsonl once present.
+                tr_compact.write_text("{}\n", encoding="utf-8")
+                self.assertEqual(
+                    resolve_transcript_path({"conversationId": "conv-123"}),
+                    str(tr_compact),
+                )
+                # Path traversal characters are strictly rejected.
+                for bad_id in ("../conv-123", "a/b", r"a\b", "..", "conv..123"):
+                    self.assertEqual(resolve_transcript_path({"conversationId": bad_id}), "")
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GOVERNOR_BRAIN_DIR": "",
+                    "EUTECTIC_BRAIN_DIR": str(brain_eut),
+                    "MODEL_ROUTER_BRAIN_DIR": str(brain_mr),
+                },
+                clear=False,
+            ):
+                self.assertEqual(
+                    resolve_transcript_path({"session_id": "sess-eut"}),
+                    str(tr_eut),
+                )
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GOVERNOR_BRAIN_DIR": "",
+                    "EUTECTIC_BRAIN_DIR": "",
+                    "MODEL_ROUTER_BRAIN_DIR": str(brain_mr),
+                },
+                clear=False,
+            ):
+                self.assertEqual(
+                    resolve_transcript_path({"session_id": "sess-456"}),
+                    str(tr_mr),
+                )
+
+            # End-to-end wiring across PreToolUse, PostToolUse, and Stop via brain fallback.
+            repo = make_governed_repo(tmp_dir / "repo", {"max_worker_unedited_probes": 2})
+            now_dt = dt.datetime(2026, 11, 29, 15, 0, 0, tzinfo=dt.timezone.utc)
+            t_start = (now_dt - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            reset_roadmap_clock(repo, original_eta_utc="2026-11-29T14:00:00Z", now_dt=now_dt)
+
+            worker_rows = [
+                {"step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": t_start, "content": "@worker-1 go"},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": t_start,
+                    "response": "Everything is on track.",
+                    "toolCalls": [
+                        {"name": "run_command", "args": {"CommandLine": "python3 -c 'print(1)'"}},
+                        {"name": "run_command", "args": {"CommandLine": "python3 -c 'print(2)'"}},
+                    ],
+                },
+            ]
+            tr_compact.write_text("\n".join(json.dumps(r) for r in worker_rows) + "\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"GOVERNOR_BRAIN_DIR": str(brain_gov)}, clear=False):
+                d_pre = explain_decision(
+                    agy_cmd_payload("python3 -c 'print(3)'", repo, extra={"conversationId": "conv-123"}),
+                    now=now_dt,
+                )
+                self.assertEqual(d_pre.rule_id, "solo_loop.circuit_breaker")
+
+                d_post = explain_decision(
+                    agy_cmd_payload(
+                        "python3 train_stage.py --units 1",
+                        repo,
+                        event="PostToolUse",
+                        call_id="post-tr",
+                        extra={"conversationId": "conv-123", "exitCode": 0, "durationSec": 12.0},
+                    ),
+                    now=now_dt,
+                )
+                self.assertEqual(d_post.rule_id, "post_tool.recorded")
+                receipts_disk = json.loads(
+                    (repo / ".agents" / "state" / "canary_receipts.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(receipts_disk["receipts"][-1]["transcript_path"], str(tr_compact))
+
+                d_stop = explain_decision(
+                    {"hookEventName": "Stop", "cwd": str(repo), "conversationId": "conv-123"},
+                    now=now_dt,
+                    procs=[],
+                )
+                self.assertEqual(d_stop.rule_id, "schedule.unreported_slip_denied")
+
+    def test_gemini_cli_before_tool_after_tool_and_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_governed_repo(Path(tmp) / "repo", {"require_heavy_log_redirect": True})
+            now_dt = dt.datetime(2026, 11, 29, 15, 0, 0, tzinfo=dt.timezone.utc)
+
+            for ev in ("BeforeTool", "AfterTool", "BeforeToolSelection"):
+                self.assertEqual(detect_harness({"hook_event_name": ev}), "gemini-cli")
+
+            # BeforeTool allow returns empty dict {}.
+            allow_payload = {
+                "hook_event_name": "BeforeTool",
+                "cwd": str(repo),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "git status --short"},
+            }
+            d_allow = explain_decision(allow_payload, now=now_dt)
+            self.assertEqual(d_allow.harness, "gemini-cli")
+            self.assertEqual(d_allow.action, "allow")
+            self.assertEqual(d_allow.wire_response, {})
+
+            # BeforeTool deny returns {"decision": "deny", "reason": ...}.
+            deny_payload = {
+                "hook_event_name": "BeforeTool",
+                "cwd": str(repo),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "python3 train_stage.py --units 1"},
+            }
+            d_deny = explain_decision(deny_payload, now=now_dt)
+            self.assertEqual(d_deny.harness, "gemini-cli")
+            self.assertEqual(d_deny.rule_id, "heavy_cmd.unredirected_stdout")
+            self.assertEqual(d_deny.wire_response.get("decision"), "deny")
+            self.assertIn("reason", d_deny.wire_response)
+
+            # BeforeTool REPL hang guard denies even without config.
+            plain = Path(tmp) / "plain"
+            (plain / ".git").mkdir(parents=True)
+            d_repl = explain_decision(
+                {
+                    "hook_event_name": "BeforeTool",
+                    "cwd": str(plain),
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "python3"},
+                },
+                now=now_dt,
+            )
+            self.assertEqual(d_repl.harness, "gemini-cli")
+            self.assertEqual(d_repl.rule_id, "shell.interactive_repl_denied")
+            self.assertEqual(d_repl.wire_response.get("decision"), "deny")
+
+            # AfterTool records canary receipt and returns {}.
+            after_payload = {
+                "hook_event_name": "AfterTool",
+                "cwd": str(repo),
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "python3 train_stage.py --units 1 > run.log"},
+                "durationSec": 45.0,
+                "exitCode": 0,
+            }
+            d_after = explain_decision(after_payload, now=now_dt)
+            self.assertEqual(d_after.harness, "gemini-cli")
+            self.assertEqual(d_after.rule_id, "post_tool.recorded")
+            self.assertEqual(d_after.wire_response, {})
+
+            # BeforeToolSelection returns {}.
+            d_sel = explain_decision(
+                {"hook_event_name": "BeforeToolSelection", "cwd": str(repo)},
+                now=now_dt,
+            )
+            self.assertEqual(d_sel.harness, "gemini-cli")
+            self.assertEqual(d_sel.wire_response, {})
+
+            # CLI explain supports --harness gemini-cli.
+            buf_g = io.StringIO()
+            with redirect_stdout(buf_g):
+                rc_g = main(
+                    [
+                        "explain",
+                        "--harness",
+                        "gemini-cli",
+                        "--event",
+                        "BeforeTool",
+                        "--cwd",
+                        str(repo),
+                        "--command",
+                        "python3",
+                    ]
+                )
+            self.assertEqual(rc_g, 0)
+            parsed_g = json.loads(buf_g.getvalue())
+            self.assertEqual(parsed_g["harness"], "gemini-cli")
+            self.assertEqual(parsed_g["wire_response"]["decision"], "deny")
 
 
 if __name__ == "__main__":

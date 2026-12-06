@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "execution-governor"
-version = "0.1.0"
-description = "Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 preflight digest gate, immutable Dual-ETA clock, and shell hang guard for Google Antigravity and Claude Code (0 LLM tokens, pure Python stdlib)."
+version = "0.2.0"
+description = "Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 preflight digest gate, immutable Dual-ETA clock, ratchet stall breaker, and shell hang guard for Google Antigravity, Claude Code, and Gemini CLI (0 LLM tokens, pure Python stdlib)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -13,6 +13,7 @@ authors = [{ name = "Zac de Lusignan" }]
 keywords = [
     "antigravity",
     "claude-code",
+    "gemini-cli",
     "execution-governor",
     "resource-broker",
     "rss-watchdog",

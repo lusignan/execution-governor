@@ -25,11 +25,12 @@ from execution_governor.preflight import compute_tree_digest, stamp_preflight
 from execution_governor.schedule import (
     build_clock_banner,
     read_roadmap_clock,
+    record_ratchet_outcome,
     reset_roadmap_clock,
     utc_now,
 )
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 _USAGE_SUMMARY = """usage: execution-governor [--version] [--self-test] <command> [options]
        execution-governor  (reads hook JSON from stdin and writes decision JSON to stdout)
@@ -41,6 +42,7 @@ commands:
   stamp-preflight [--root DIR] -- <CMD...>   Run preflight command and write SHA-256 digest receipt
   clock status [--root DIR] [--json]         Inspect immutable Dual-ETA roadmap clock state
   clock reset --original-eta <ISO> [opts]    Explicitly reset roadmap_clock.json original target
+  record-ratchet --status <S> [opts]         Record keep/discard/reset outcome for ratchet stall breaker
   digest [--root DIR] [--glob PATTERN...]    Compute deterministic SHA-256 source-tree digest
   explain [options]                          Inspect decision, rule ID, wire response, and warnings
 """
@@ -248,6 +250,19 @@ def _cmd_clock(argv: list[str]) -> int:
     return 2
 
 
+def _cmd_record_ratchet(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="execution-governor record-ratchet")
+    parser.add_argument("--status", required=True, choices=("keep", "discard", "reset"))
+    parser.add_argument("--metric", type=float, default=None)
+    parser.add_argument("--note", default="")
+    parser.add_argument("--cwd", "--root", dest="cwd", default=None)
+    args = parser.parse_args(argv)
+    root, _ = _resolve_root_and_cfg(args.cwd)
+    rec = record_ratchet_outcome(root, args.status, metric=args.metric, note=args.note)
+    print(json.dumps(rec, indent=2, sort_keys=True))
+    return 0
+
+
 def _cmd_digest(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="execution-governor digest")
     parser.add_argument("--root", default=None)
@@ -261,10 +276,23 @@ def _cmd_digest(argv: list[str]) -> int:
 
 def _cmd_explain(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="execution-governor explain")
-    parser.add_argument("--harness", choices=("antigravity", "claude-code"), default="antigravity")
+    parser.add_argument(
+        "--harness",
+        choices=("antigravity", "claude-code", "gemini-cli"),
+        default="antigravity",
+    )
     parser.add_argument(
         "--event",
-        choices=("PreToolUse", "PostToolUse", "PreInvocation", "UserPromptSubmit", "Stop"),
+        choices=(
+            "PreToolUse",
+            "PostToolUse",
+            "PreInvocation",
+            "UserPromptSubmit",
+            "Stop",
+            "BeforeTool",
+            "AfterTool",
+            "BeforeToolSelection",
+        ),
         default="PreToolUse",
     )
     parser.add_argument("--tool", default="")
@@ -287,11 +315,16 @@ def _cmd_explain(argv: list[str]) -> int:
     else:
         tool = args.tool
         if not tool and args.command:
-            tool = "Bash" if args.harness == "claude-code" else "run_command"
+            if args.harness == "claude-code":
+                tool = "Bash"
+            elif args.harness == "gemini-cli":
+                tool = "run_shell_command"
+            else:
+                tool = "run_command"
         elif not tool and args.path:
             tool = "Write" if args.harness == "claude-code" else "write_file"
 
-        if args.harness == "claude-code":
+        if args.harness in ("claude-code", "gemini-cli"):
             tool_input: dict[str, Any] = {}
             if args.command:
                 tool_input["command"] = args.command
@@ -299,8 +332,19 @@ def _cmd_explain(argv: list[str]) -> int:
                 tool_input["file_path"] = args.path
             if args.content:
                 tool_input["content"] = args.content
+            if args.harness == "gemini-cli":
+                event_map = {
+                    "PreToolUse": "BeforeTool",
+                    "PostToolUse": "AfterTool",
+                    "PreInvocation": "BeforeAgent",
+                    "UserPromptSubmit": "BeforeAgent",
+                    "Stop": "AfterAgent",
+                }
+                hook_ev = event_map.get(args.event, args.event)
+            else:
+                hook_ev = "UserPromptSubmit" if args.event == "PreInvocation" else args.event
             payload = {
-                "hook_event_name": "UserPromptSubmit" if args.event == "PreInvocation" else args.event,
+                "hook_event_name": hook_ev,
                 "cwd": args.cwd,
                 "last_user_input": args.last_user_input,
                 "last_assistant_message": args.last_assistant_message,
@@ -373,6 +417,9 @@ def _run_hook_stdin() -> int:
             or '"Stop"' in raw
             or '"PreInvocation"' in raw
             or '"UserPromptSubmit"' in raw
+            or '"BeforeTool"' in raw
+            or '"AfterTool"' in raw
+            or '"BeforeToolSelection"' in raw
             or '"hook_event_name"' in raw
             or '"tool_name"' in raw
         )
@@ -402,6 +449,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_stamp_preflight(args_list[1:])
     if first == "clock":
         return _cmd_clock(args_list[1:])
+    if first == "record-ratchet":
+        return _cmd_record_ratchet(args_list[1:])
     if first == "digest":
         return _cmd_digest(args_list[1:])
     if first == "explain":

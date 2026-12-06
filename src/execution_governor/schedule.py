@@ -480,6 +480,8 @@ def check_unreported_slip(
     payload: dict[str, Any],
     root: Path,
     now_dt: dt.datetime,
+    *,
+    transcript_path: str = "",
 ) -> str | None:
     """Block Stop replies that spin schedule/ETA after `original_eta_utc` without citing original + slip."""
     if payload.get("continuationActive") or payload.get("stop_hook_active"):
@@ -494,7 +496,13 @@ def check_unreported_slip(
 
     last_msg = str(payload.get("last_assistant_message") or payload.get("lastAssistantMessage") or "").strip()
     if not last_msg:
-        t_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+        t_path = transcript_path or str(
+            payload.get("agentTranscriptPath")
+            or payload.get("transcriptPath")
+            or payload.get("transcript_path")
+            or payload.get("agent_transcript_path")
+            or ""
+        )
         last_msg = last_assistant_text_from_transcript(t_path)
     if not last_msg:
         return None
@@ -596,7 +604,7 @@ def _cmd_hash(cmd: str) -> str:
 
 def _strip_exported_prefix(cmd: str, required_env: dict[str, str]) -> str:
     s = cmd.strip()
-    keys = set(required_env.keys())
+    keys = set(required_env.keys()) | {"COMPOSE_PROJECT_NAME", "GOVERNOR_WORKTREE_PORT_OFFSET"}
     if s.startswith("export "):
         for sep in (" && ", "\n"):
             if sep in s:
@@ -650,6 +658,8 @@ def record_canary_receipt(
     call_id: str,
     cmd: str,
     now_dt: dt.datetime,
+    *,
+    transcript_path: str = "",
 ) -> dict[str, Any]:
     """Record a PostToolUse command execution receipt into `.agents/state/canary_receipts.json`."""
     now_epoch = now_dt.timestamp()
@@ -724,6 +734,8 @@ def record_canary_receipt(
         "tree_digest": tree_digest,
         "ts": fmt_iso_utc(now_dt),
     }
+    if transcript_path:
+        receipt["transcript_path"] = transcript_path
 
     receipts_path = root / ".agents" / "state" / "canary_receipts.json"
     existing = _read_json(receipts_path)
@@ -878,4 +890,123 @@ def check_swarm_budget(
             "`compileall`, `mypy`, `ruff`) and final delivery steps are permitted."
         )
 
+    return None
+
+
+def ratchet_state_path(root: Path) -> Path:
+    """Return `<root>/.agents/state/ratchet_state.json`."""
+    return root / ".agents" / "state" / "ratchet_state.json"
+
+
+def read_ratchet_state(root: Path) -> dict[str, Any] | None:
+    """Read persisted ratchet state if present and valid JSON."""
+    loaded = _read_json(ratchet_state_path(root))
+    return loaded if isinstance(loaded, dict) else None
+
+
+def record_ratchet_outcome(
+    root: Path,
+    status: str,
+    metric: float | None = None,
+    note: str = "",
+    *,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Record a ratchet outcome (`keep`, `discard`, or `reset`) into `.agents/state/ratchet_state.json`."""
+    norm_status = status.strip().lower()
+    if norm_status not in ("keep", "discard", "reset"):
+        raise ValueError(f"Invalid ratchet status {status!r}; expected one of 'keep', 'discard', 'reset'")
+
+    cur_dt = utc_now(now_dt)
+    ts_str = fmt_iso_utc(cur_dt)
+    existing = read_ratchet_state(root)
+
+    consecutive_discards = 0
+    total_keeps = 0
+    total_discards = 0
+    last_kept_metric: float | None = None
+    history: list[dict[str, Any]] = []
+
+    if isinstance(existing, dict):
+        raw_cd = existing.get("consecutive_discards", 0)
+        if isinstance(raw_cd, int) and not isinstance(raw_cd, bool) and raw_cd >= 0:
+            consecutive_discards = raw_cd
+        raw_tk = existing.get("total_keeps", 0)
+        if isinstance(raw_tk, int) and not isinstance(raw_tk, bool) and raw_tk >= 0:
+            total_keeps = raw_tk
+        raw_td = existing.get("total_discards", 0)
+        if isinstance(raw_td, int) and not isinstance(raw_td, bool) and raw_td >= 0:
+            total_discards = raw_td
+        raw_lkm = existing.get("last_kept_metric")
+        if isinstance(raw_lkm, (int, float)) and not isinstance(raw_lkm, bool):
+            last_kept_metric = float(raw_lkm)
+        raw_hist = existing.get("history")
+        if isinstance(raw_hist, list):
+            history = [entry for entry in raw_hist if isinstance(entry, dict)]
+
+    metric_val = float(metric) if metric is not None else None
+    if norm_status == "discard":
+        consecutive_discards += 1
+        total_discards += 1
+    elif norm_status == "keep":
+        consecutive_discards = 0
+        total_keeps += 1
+        if metric_val is not None:
+            last_kept_metric = metric_val
+    else:
+        consecutive_discards = 0
+
+    history.append(
+        {
+            "status": norm_status,
+            "metric": metric_val,
+            "note": note,
+            "ts": ts_str,
+        }
+    )
+    if len(history) > 100:
+        history = history[-100:]
+
+    state: dict[str, Any] = {
+        "consecutive_discards": consecutive_discards,
+        "total_keeps": total_keeps,
+        "total_discards": total_discards,
+        "last_status": norm_status,
+        "last_metric": metric_val,
+        "last_kept_metric": last_kept_metric,
+        "last_note": note,
+        "updated_at_utc": ts_str,
+        "history": history,
+    }
+    _atomic_write_json(ratchet_state_path(root), state)
+    return state
+
+
+def check_ratchet_stall(
+    cmd: str,
+    root: Path,
+    cfg: HarnessConfig,
+    last_input: str = "",
+) -> str | None:
+    """Deny heavy commands once consecutive ratchet discards reach `cfg.max_ratchet_discards`."""
+    if cfg.max_ratchet_discards <= 0:
+        return None
+    if "[allow-ratchet]" in last_input.lower():
+        return None
+    if not matches_heavy_command(cmd, cfg):
+        return None
+
+    state = read_ratchet_state(root)
+    if not isinstance(state, dict):
+        return None
+    raw_discards = state.get("consecutive_discards", 0)
+    if not isinstance(raw_discards, int) or isinstance(raw_discards, bool):
+        return None
+    if raw_discards >= cfg.max_ratchet_discards:
+        return (
+            f"Execution Governor [ratchet.stall_human_review_required]: {raw_discards} consecutive "
+            f"ratchet discards reached ceiling ({cfg.max_ratchet_discards}). Open-loop optimization "
+            "must pause for human review; reset via `execution-governor record-ratchet --status reset` "
+            "or pass [allow-ratchet] in the user turn."
+        )
     return None

@@ -37,6 +37,9 @@
   "max_worker_unedited_probes": 5,
   "max_worker_solo_seconds": 2700,
   "enable_global_shell_hang_guard": true,
+  "require_heavy_log_redirect": false,
+  "isolate_worktree_ports": false,
+  "max_ratchet_discards": 0,
   "required_env": {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",

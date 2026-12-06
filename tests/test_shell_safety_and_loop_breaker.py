@@ -2,18 +2,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from tests.helpers import agy_cmd_payload, agy_edit_payload, cc_cmd_payload, make_governed_repo
+from tests.helpers import (
+    agy_cmd_payload,
+    agy_edit_payload,
+    cc_cmd_payload,
+    make_governed_repo,
+    make_linked_worktree,
+)
 
 # isort: split
 from execution_governor.adapters import explain_decision
+from execution_governor.config import discover_harness_config
+from execution_governor.shell_safety import check_unredirected_heavy_stdout, inject_required_env
 
 
 class TestShellSafetyAndLoopBreaker(unittest.TestCase):
@@ -49,6 +59,7 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             # Open-stdin hook script invocations denied; non-blocking flags/stdin allowed.
             for bad_hook in (
                 "python3 hooks/governor_hook.py",
+                "python3 hooks/suite_dispatch.py",
                 "python3 tools/budget_guard.py",
                 "python3 scripts/model_router.py",
             ):
@@ -61,6 +72,11 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
                 "python3 hooks/governor_hook.py explain --command 'echo ok'",
                 "python3 hooks/governor_hook.py < /dev/null",
                 "echo '{}' | python3 hooks/governor_hook.py",
+                "python3 hooks/suite_dispatch.py --self-test",
+                "python3 hooks/suite_dispatch.py --help",
+                "python3 hooks/suite_dispatch.py --version",
+                "python3 hooks/suite_dispatch.py < /dev/null",
+                "echo '{}' | python3 hooks/suite_dispatch.py",
                 "python3 tests/test_budget_guard.py",
             ):
                 d = explain_decision(agy_cmd_payload(ok_hook, plain))
@@ -144,11 +160,16 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             self.assertTrue(d_tag.wire_response["overwrite"]["CommandLine"].startswith("export "))
             self.assertIn("\n# outcome-freeze-benchmark:", d_tag.wire_response["overwrite"]["CommandLine"])
 
-            # Solo-loop breaker on Antigravity transcript (3 consecutive unedited probes).
+            # Solo-loop breaker on Antigravity worker transcript (3 consecutive unedited probes).
             agy_tr = tmp_dir / "agy_worker.jsonl"
             t_start = (now_dt - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
             rows: list[dict[str, Any]] = [
-                {"type": "USER_INPUT", "created_at": t_start, "content": "[swarm] @worker-1 diagnose error"},
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": t_start,
+                    "content": "[swarm] @worker-1 diagnose error",
+                },
             ]
             for idx in range(3):
                 rows.append(
@@ -173,11 +194,16 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             )
             self.assertEqual(d_ver.rule_id, "env.required_injected")
 
-            # Claude Code transcript: edit resets unedited_probes, but time cap triggers solo_loop.
+            # Claude Code sidechain worker transcript: edit resets unedited_probes, time cap triggers.
             cc_tr = tmp_dir / "cc_worker.jsonl"
             t_old = (now_dt - dt.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
             cc_rows = [
-                {"type": "user", "timestamp": t_old, "content": "recorded on the board @worker-cc run check"},
+                {
+                    "type": "user",
+                    "isSidechain": True,
+                    "timestamp": t_old,
+                    "content": "recorded on the board @worker-cc run check",
+                },
                 {
                     "type": "assistant",
                     "timestamp": t_old,
@@ -277,7 +303,14 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             # Transcript > 256 KiB where initial @worker message lives only in head_text and < 3 probes ran.
             big_tr = tmp_dir / "large_worker.jsonl"
             lines: list[str] = [
-                json.dumps({"type": "USER_INPUT", "created_at": t_old, "content": "[swarm] @worker-1 run task"})
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": t_old,
+                        "content": "[swarm] @worker-1 run task",
+                    }
+                )
             ]
             filler = "x" * 1024
             for i in range(320):
@@ -318,6 +351,218 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
                     now=now_dt,
                 )
                 self.assertEqual(d.rule_id, "solo_loop.circuit_breaker", next_cmd)
+
+    def test_solo_loop_root_prompt_protection_and_worker_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = make_governed_repo(
+                tmp_dir / "repo",
+                {"max_worker_unedited_probes": 2, "max_worker_solo_seconds": 600},
+            )
+            now_dt = dt.datetime(2026, 11, 29, 16, 0, 0, tzinfo=dt.timezone.utc)
+            t_old = (now_dt - dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            probe_rows = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": t_old,
+                    "toolCalls": [{"name": "run_command", "args": {"CommandLine": f"python3 -c 'print({i})'"}}],
+                }
+                for i in range(4)
+            ]
+
+            # 1. Antigravity root USER_INPUT quoting swarm markers is NEVER misclassified as a worker.
+            root_agy = tmp_dir / "root_agy.jsonl"
+            root_agy_rows: list[dict[str, Any]] = [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "created_at": t_old,
+                    "content": "Inspect [swarm] @coordinator and post_message logs please",
+                },
+                *probe_rows,
+            ]
+            root_agy.write_text("\n".join(json.dumps(r) for r in root_agy_rows) + "\n", encoding="utf-8")
+            d_root_agy = explain_decision(
+                agy_cmd_payload("python3 -c 'print(9)'", repo, transcript_path=str(root_agy)),
+                now=now_dt,
+            )
+            self.assertNotEqual(d_root_agy.rule_id, "solo_loop.circuit_breaker")
+
+            # 2. source == USER_EXPLICIT on line 0 is NEVER misclassified as a worker.
+            explicit_tr = tmp_dir / "explicit.jsonl"
+            explicit_rows: list[dict[str, Any]] = [
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "USER_EXPLICIT",
+                    "created_at": t_old,
+                    "content": "[swarm] @worker-1 debug",
+                },
+                *probe_rows,
+            ]
+            explicit_tr.write_text("\n".join(json.dumps(r) for r in explicit_rows) + "\n", encoding="utf-8")
+            d_exp = explain_decision(
+                agy_cmd_payload("python3 -c 'print(9)'", repo, transcript_path=str(explicit_tr)),
+                now=now_dt,
+            )
+            self.assertNotEqual(d_exp.rule_id, "solo_loop.circuit_breaker")
+
+            # 3. Non-sidechain Claude root `user` row without <swarm_worker> is NEVER misclassified.
+            root_cc = tmp_dir / "root_cc.jsonl"
+            root_cc_rows: list[dict[str, Any]] = [
+                {
+                    "type": "user",
+                    "isSidechain": False,
+                    "timestamp": t_old,
+                    "content": "Check recorded on the board @worker-1 and SendMessage behavior",
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": t_old,
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "name": "Bash", "input": {"command": "python3 probe.py"}},
+                            {"type": "tool_use", "name": "Bash", "input": {"command": "python3 probe.py"}},
+                            {"type": "tool_use", "name": "Bash", "input": {"command": "python3 probe.py"}},
+                        ]
+                    },
+                },
+            ]
+            root_cc.write_text("\n".join(json.dumps(r) for r in root_cc_rows) + "\n", encoding="utf-8")
+            d_root_cc = explain_decision(
+                cc_cmd_payload("python3 probe.py", repo, transcript_path=str(root_cc)),
+                now=now_dt,
+            )
+            self.assertNotEqual(d_root_cc.rule_id, "solo_loop.circuit_breaker")
+
+            # 4. step_index == 0 SYSTEM_MESSAGE worker (even without swarm marker text) IS enforced.
+            sys_worker = tmp_dir / "sys_worker.jsonl"
+            sys_worker_rows: list[dict[str, Any]] = [
+                {"step_index": 0, "type": "SYSTEM_MESSAGE", "created_at": t_old, "content": "Assigned task."},
+                *probe_rows,
+            ]
+            sys_worker.write_text("\n".join(json.dumps(r) for r in sys_worker_rows) + "\n", encoding="utf-8")
+            d_sys = explain_decision(
+                agy_cmd_payload("python3 -c 'print(9)'", repo, transcript_path=str(sys_worker)),
+                now=now_dt,
+            )
+            self.assertEqual(d_sys.rule_id, "solo_loop.circuit_breaker")
+
+            # 5. Claude isSidechain == True worker (even without swarm marker text) IS enforced.
+            sidechain_cc = tmp_dir / "sidechain_cc.jsonl"
+            sidechain_rows: list[dict[str, Any]] = [
+                {"type": "user", "isSidechain": True, "timestamp": t_old, "content": "Inspect build."},
+                root_cc_rows[1],
+            ]
+            sidechain_cc.write_text(
+                "\n".join(json.dumps(r) for r in sidechain_rows) + "\n", encoding="utf-8"
+            )
+            d_sc = explain_decision(
+                cc_cmd_payload("python3 probe.py", repo, transcript_path=str(sidechain_cc)),
+                now=now_dt,
+            )
+            self.assertEqual(d_sc.rule_id, "solo_loop.circuit_breaker")
+
+    def test_unredirected_heavy_stdout_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_off = make_governed_repo(Path(tmp) / "repo_off")
+            cfg_off = discover_harness_config(cwd=str(repo_off))
+            assert cfg_off is not None
+            self.assertIsNone(check_unredirected_heavy_stdout("python3 train_stage.py --units 1", cfg_off))
+
+            repo = make_governed_repo(Path(tmp) / "repo_on", {"require_heavy_log_redirect": True})
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+
+            # Unredirected heavy commands are denied (including stderr-only redirect and quoted '>').
+            for bad_cmd in (
+                "python3 train_stage.py --units 4",
+                "python3 train_stage.py --units 4 2>&1",
+                "python3 train_stage.py --units 4 2> err.log",
+                "python3 train_stage.py --expr 'x > 1'",
+                "echo start > boot.log && python3 train_stage.py --units 4",
+                "uv run -q python3 train_stage.py --units 4",
+            ):
+                d_bad = explain_decision(agy_cmd_payload(bad_cmd, repo))
+                self.assertEqual(d_bad.rule_id, "heavy_cmd.unredirected_stdout", bad_cmd)
+
+            # Redirected stdout (>, >>, 1>, &>, | tee) and quiet flags (-q, --quiet) pass stdout guard.
+            for ok_cmd in (
+                "python3 train_stage.py --units 4 > run.log 2>&1",
+                "python3 train_stage.py --units 4 >> run.log",
+                "python3 train_stage.py --units 4 1> run.log",
+                "python3 train_stage.py --units 4 &> run.log",
+                "python3 train_stage.py --units 4 2>&1 | tee run.log",
+                "python3 train_stage.py --units 4 -q",
+                "python3 train_stage.py --units 4 --quiet",
+                "python3 helper_script.py --units 4",
+            ):
+                self.assertIsNone(check_unredirected_heavy_stdout(ok_cmd, cfg), ok_cmd)
+
+    def test_worktree_port_isolation_env_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            main_repo = make_governed_repo(
+                tmp_dir / "main_repo",
+                {"isolate_worktree_ports": True},
+            )
+            wt_a = make_linked_worktree(main_repo, tmp_dir / "wt_alpha")
+            wt_b = make_linked_worktree(main_repo, tmp_dir / "wt_beta")
+            wt_off = make_linked_worktree(
+                main_repo,
+                tmp_dir / "wt_disabled",
+                {"isolate_worktree_ports": False},
+            )
+
+            cfg_main = discover_harness_config(cwd=str(main_repo))
+            cfg_a = discover_harness_config(cwd=str(wt_a))
+            cfg_b = discover_harness_config(cwd=str(wt_b))
+            cfg_off = discover_harness_config(cwd=str(wt_off))
+            assert cfg_main is not None and cfg_a is not None and cfg_b is not None and cfg_off is not None
+
+            # Main repo (.git directory) and isolate_worktree_ports=False do not inject worktree vars.
+            self.assertIsNone(inject_required_env("docker compose up -d", cfg_main))
+            self.assertIsNone(inject_required_env("docker compose up -d", cfg_off))
+            main_py = inject_required_env("python3 app.py", cfg_main)
+            assert main_py is not None
+            self.assertNotIn("COMPOSE_PROJECT_NAME=", main_py)
+            self.assertNotIn("GOVERNOR_WORKTREE_PORT_OFFSET=", main_py)
+
+            # Linked worktree deterministically derives COMPOSE_PROJECT_NAME and port offset 1000..8999.
+            expected_digest_a = hashlib.sha256(str(wt_a.resolve()).encode("utf-8")).hexdigest()
+            expected_proj_a = f"wt_{expected_digest_a[:8]}"
+            expected_off_a = 1000 + (int(expected_digest_a[:8], 16) % 8000)
+            self.assertGreaterEqual(expected_off_a, 1000)
+            self.assertLessEqual(expected_off_a, 8999)
+
+            dc_a = inject_required_env("docker compose up -d", cfg_a)
+            assert dc_a is not None
+            self.assertIn(f"COMPOSE_PROJECT_NAME={expected_proj_a}", dc_a)
+            self.assertIn(f"GOVERNOR_WORKTREE_PORT_OFFSET={expected_off_a}", dc_a)
+            self.assertNotIn("OMP_NUM_THREADS=", dc_a)
+
+            # Distinct linked worktrees get distinct deterministic identifiers.
+            dc_b = inject_required_env("docker compose up -d", cfg_b)
+            assert dc_b is not None
+            m_a = re.search(r"COMPOSE_PROJECT_NAME=(wt_[0-9a-f]{8})", dc_a)
+            m_b = re.search(r"COMPOSE_PROJECT_NAME=(wt_[0-9a-f]{8})", dc_b)
+            self.assertIsNotNone(m_a)
+            self.assertIsNotNone(m_b)
+            assert m_a is not None and m_b is not None
+            self.assertNotEqual(m_a.group(1), m_b.group(1))
+
+            # Python command in linked worktree gets both required_env and worktree isolation vars.
+            d_py = explain_decision(agy_cmd_payload("python3 server.py", wt_a))
+            self.assertEqual(d_py.rule_id, "env.required_injected")
+            rw = d_py.wire_response["overwrite"]["CommandLine"]
+            self.assertIn("OMP_NUM_THREADS=1", rw)
+            self.assertIn(f"COMPOSE_PROJECT_NAME={expected_proj_a}", rw)
+            self.assertIn(f"GOVERNOR_WORKTREE_PORT_OFFSET={expected_off_a}", rw)
+
+            # Already-present assignments are preserved without duplication.
+            already = "COMPOSE_PROJECT_NAME=custom GOVERNOR_WORKTREE_PORT_OFFSET=2500 docker compose up"
+            self.assertIsNone(inject_required_env(already, cfg_a))
 
 
 if __name__ == "__main__":

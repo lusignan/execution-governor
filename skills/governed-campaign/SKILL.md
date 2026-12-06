@@ -37,18 +37,32 @@ Inspect host lease capacity before scaling:
 execution-governor reserve status --json
 ```
 
-Launch the multi-unit run inside the host-singleton CPU/RAM lease broker and live RSS watchdog:
+Launch the multi-unit run inside the host-singleton CPU/RAM lease broker and live RSS watchdog (redirect stdout to a log file when `require_heavy_log_redirect` is enabled, and let `isolate_worktree_ports` bind linked worktrees to isolated `COMPOSE_PROJECT_NAME` and `GOVERNOR_WORKTREE_PORT_OFFSET` values):
 
 ```bash
 execution-governor reserve run full-sweep --cores 4 --limit-gib 8.0 --member-limit-mib 2048 \
-  -- python3 train_stage.py --units 16
+  -- python3 train_stage.py --units 16 > .agents/logs/full_sweep.log 2>&1
 ```
 
 - Exit `0`: workload completed within CPU, per-worker RSS, group RSS, and free-RAM bounds.
 - Exit `3`: RSS or host free-memory watchdog terminated the process group safely.
 - Exit `4`: host lease admission timed out waiting for `--max-wait` seconds.
 
-## Step 4: Report Progress Using the Immutable Dual-ETA Clock
+## Step 4: Record Ratchet Outcomes for Iterative Campaigns
+When `max_ratchet_discards > 0`, persist each experiment verdict in `.agents/state/ratchet_state.json`:
+
+```bash
+execution-governor record-ratchet --status keep --metric 0.412 --note "baseline improved"
+execution-governor record-ratchet --status discard --metric 0.435 --note "regressed validation loss"
+```
+
+Once `consecutive_discards >= max_ratchet_discards`, `PreToolUse` pauses further heavy commands with `ratchet.stall_human_review_required` for human review. Resume after review with:
+
+```bash
+execution-governor record-ratchet --status reset --note "human review approved new search axis"
+```
+
+## Step 5: Report Progress Using the Immutable Dual-ETA Clock
 Inspect the locked roadmap clock:
 
 ```bash

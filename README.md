@@ -4,17 +4,17 @@
 
 # Execution Governor
 
-**Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, and shell hang guard for Google Antigravity and Claude Code (`0` LLM tokens, pure Python 3.9+ stdlib).**
+**Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, ratchet stall breaker, and shell hang guard for Google Antigravity, Claude Code, and Gemini CLI (`0` LLM tokens, pure Python 3.9+ stdlib).**
 
 <p align="left">
   <a href="https://github.com/lusignan/execution-governor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/execution-governor/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#quickstart"><img src="https://img.shields.io/badge/harnesses-Antigravity%20%7C%20Claude%20Code-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Antigravity | Claude Code"></a>
+  <a href="#quickstart"><img src="https://img.shields.io/badge/harnesses-Antigravity%20%7C%20Claude%20Code%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Antigravity | Claude Code | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
 </p>
 
-Long-running agentic engineering sessions fail on physical execution invariants long before model intelligence runs out: multiple workspaces oversubscribe host RAM and CPU simultaneously, edits slip past unverified source trees into multi-hour runs, inline shells hang on bare REPLs or open-stdin hooks, cleanup blocks delete protected artifacts, and status updates silently reset slipped deadlines. `execution-governor` enforces deterministic runtime controls across `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop` hooks with zero external packages and zero LLM calls.
+Long-running agentic engineering sessions fail on physical execution invariants long before model intelligence runs out: multiple workspaces oversubscribe host RAM and CPU simultaneously, edits slip past unverified source trees into multi-hour runs, verbose heavy commands flood LLM context with multi-MB stdout, parallel git worktrees collide on container names and ports, open-loop optimization spins past diminishing returns, inline shells hang on bare REPLs or open-stdin hooks, cleanup blocks delete protected artifacts, and status updates silently reset slipped deadlines. `execution-governor` enforces deterministic runtime controls across `PreInvocation`, `PreToolUse` / `BeforeTool`, `PostToolUse` / `AfterTool`, and `Stop` hooks with zero external packages and zero LLM calls.
 
 ---
 
@@ -22,16 +22,17 @@ Long-running agentic engineering sessions fail on physical execution invariants 
 
 ```mermaid
 flowchart LR
-    AGY["Google Antigravity\nPreInvocation / PreToolUse\nPostToolUse / Stop"] --> AD["Cross-Harness Adapter\nadapters.py"]
+    AGY["Google Antigravity\nPreInvocation / PreToolUse\nPostToolUse / Stop"] --> AD["Cross-Harness Adapter\nadapters.py\n(+ transcript fallback)"]
     CC["Claude Code\nUserPromptSubmit / PreToolUse\nPostToolUse / Stop"] --> AD
+    GCLI["Gemini CLI\nBeforeTool / AfterTool\nBeforeToolSelection"] --> AD
 
     AD --> SH["Shell Hang Firewall\nshell_safety.py\n(REPL, open-stdin hooks,\ndarwin Polars+fork, nohup &)"]
     AD --> CFG["Config Discovery\nconfig.py\n(.agents/harness.json +\ngit worktree inheritance)"]
 
     CFG --> PF["Preflight Digest Gate\npreflight.py\n(SHA-256 watched globs)"]
-    CFG --> SC["Dual-ETA Clock & Canaries\nschedule.py\n(roadmap_clock.json,\nwall ceiling, swarm_budget.json)"]
+    CFG --> SC["Dual-ETA Clock, Canaries & Ratchet\nschedule.py\n(roadmap_clock.json, wall ceiling,\nswarm_budget.json, ratchet_state.json)"]
     CFG --> BR["Host-Singleton Lease Broker\nbroker.py\n(host_leases.json, P-core/RAM\nbudgets, live RSS watchdog)"]
-    CFG --> AR["Artifact & Loop Guards\nshell_safety.py\n(protected dirs, outcome sweeps,\nsolo-loop breaker, required_env)"]
+    CFG --> AR["Artifact, Stdout & Loop Guards\nshell_safety.py\n(protected dirs, stdout redirect,\nroot-safe loop breaker, required_env +\nworktree port isolation)"]
 ```
 
 ---
@@ -45,12 +46,13 @@ flowchart LR
 2. **SHA-256 Dirty-Tree Preflight Gate (`preflight.py`):**
    - `stamp-preflight` runs your fast verification command, records wall duration and peak RSS MiB, computes a deterministic SHA-256 digest over `watched_source_globs`, and atomically writes `.agents/state/preflight_receipt.json`.
    - `PreToolUse` denies (`preflight.dirty_tree_denied`) any heavy command matched by `heavy_command_patterns` whenever the receipt is missing, failed, older than `preflight_max_age_seconds`, or mismatched against the live source tree.
-3. **Immutable Dual-ETA Clock, Canary Wall Ceiling & Swarm Budgets (`schedule.py`):**
+3. **Immutable Dual-ETA Clock, Canary Wall Ceiling, Swarm Budgets & Ratchet Stall Breaker (`schedule.py`):**
    - Locks `original_eta_utc` once in `.agents/state/roadmap_clock.json` and injects a `[HARNESS CLOCK]` banner at `PreInvocation`/`UserPromptSubmit`.
    - Blocks Markdown timing/memory/ETA tables containing bare `ESTIMATE`, `TBD`, or `MISSING` placeholders (`schedule.unmeasured_estimate_denied`), projects multi-unit runs from recorded `canary_receipts.json` against `max_stage_wall_minutes` (`schedule.wall_ceiling_denied`), enforces `.agents/swarm_budget.json` cutoffs (`budget.cutoff_exceeded`), and blocks slipped `Stop` replies claiming unnegated `"on track"`/`"on schedule"` or ETA without citing both `"original"` and `"slip"` (`schedule.unreported_slip_denied`).
-4. **Universal Shell Hang Firewall, Artifact Safety, Loop Breaker & Env Injection (`shell_safety.py`):**
+   - Tracks `keep`/`discard`/`reset` optimization verdicts in `.agents/state/ratchet_state.json` via `record-ratchet` and pauses heavy commands (`ratchet.stall_human_review_required`) once consecutive discards hit `max_ratchet_discards`.
+4. **Universal Shell Hang Firewall, Heavy Stdout Guard, Artifact Safety, Root-Safe Loop Breaker & Worktree Env Isolation (`shell_safety.py`):**
    - Active globally even without `.agents/harness.json`: blocks bare Python REPLs (`shell.interactive_repl_denied`), open-stdin hook invocations (`shell.hook_stdin_hang_denied`), macOS Polars + `fork` deadlocks (`shell.macos_polars_fork_denied`), and detached `nohup`/`setsid ... &` or `disown` without `wait` (`shell.detached_background_denied`).
-   - Workspace protections block forbidden `--force` rebuild flags (`artifact.force_flag_denied`), `rm -rf` and `shutil.rmtree` targeting `protected_output_dirs` or inside `finally:` blocks (`artifact.protected_dir_delete_denied`), inline sweeps over `frozen_eval_metrics` (`budget.inline_outcome_sweep_denied`), runaway unedited worker probe loops (`solo_loop.circuit_breaker`), and auto-inject missing `required_env` thread caps onto Python commands (`env.required_injected`).
+   - Workspace protections block forbidden `--force` rebuild flags (`artifact.force_flag_denied`), `rm -rf` and `shutil.rmtree` targeting `protected_output_dirs` or inside `finally:` blocks (`artifact.protected_dir_delete_denied`), inline sweeps over `frozen_eval_metrics` (`budget.inline_outcome_sweep_denied`), unredirected heavy command stdout when `require_heavy_log_redirect` is enabled (`heavy_cmd.unredirected_stdout`), runaway unedited worker probe loops (`solo_loop.circuit_breaker`, with line-0 root-prompt protection and brain transcript fallback), and auto-inject missing `required_env` thread caps plus deterministic linked-worktree `COMPOSE_PROJECT_NAME` / `GOVERNOR_WORKTREE_PORT_OFFSET` isolation (`env.required_injected`).
 
 ---
 
@@ -74,10 +76,11 @@ execution-governor explain --pretty --harness claude-code --command "python3"
 
 Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agents/harness.json` in your repository root (linked git worktrees inherit the main repository's `.agents/harness.json` automatically and may layer overrides on top). Optional hard wall-clock deadlines live in `.agents/swarm_budget.json` (see [`examples/swarm-budget.example.json`](examples/swarm-budget.example.json)).
 
-### 4. Register in Google Antigravity or Claude Code
+### 4. Register in Google Antigravity, Claude Code, or Gemini CLI
 
 - **Google Antigravity:** Clone into `~/.gemini/config/plugins/execution-governor`. Antigravity loads `plugin.json`, `hooks.json`, `rules/AGENTS.md`, and `skills/governed-campaign/SKILL.md` automatically.
 - **Claude Code:** Register `python3 /path/to/execution-governor/hooks/governor_hook.py` under `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` in `.claude/settings.json`.
+- **Gemini CLI:** Register `python3 /path/to/execution-governor/hooks/governor_hook.py` under `BeforeTool`, `AfterTool`, and `BeforeToolSelection` in `.gemini/settings.json`.
 
 ---
 
@@ -85,7 +88,7 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 
 | Command | Purpose |
 |---|---|
-| `execution-governor` (stdin JSON) | Evaluate Antigravity or Claude Code lifecycle hook event and write wire JSON to stdout |
+| `execution-governor` (stdin JSON) | Evaluate Antigravity, Claude Code, or Gemini CLI lifecycle hook event and write wire JSON to stdout |
 | `execution-governor --self-test` | Run deterministic built-in self-check (no-op allow + REPL hang guard) |
 | `execution-governor reserve run <NAME> [opts] -- <CMD...>` | Acquire host CPU/RAM lease, spawn child process group, and run live RSS watchdog (exit `3` on watchdog kill, `4` on timeout) |
 | `execution-governor reserve adopt <NAME> [opts] <PGID...>` | Adopt running process group(s) into the host lease store and RSS watchdog |
@@ -93,6 +96,7 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 | `execution-governor stamp-preflight [--root DIR] -- <CMD...>` | Execute preflight verification and atomically write `.agents/state/preflight_receipt.json` |
 | `execution-governor clock status [--root DIR] [--json]` | Inspect immutable `roadmap_clock.json` and cumulative slip banner |
 | `execution-governor clock reset --original-eta <ISO>` | Explicitly reset `roadmap_clock.json` for a new campaign |
+| `execution-governor record-ratchet --status keep\|discard\|reset [opts]` | Persist optimization verdict in `.agents/state/ratchet_state.json` for stall circuit breaking |
 | `execution-governor digest [--root DIR] [--glob PAT...]` | Print deterministic SHA-256 source-tree digest |
 | `execution-governor explain [opts]` | Inspect structured `GovernorDecision`, rule ID, wire payload, and `config_warnings` |
 
@@ -135,7 +139,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-plan
 
 | Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
 |---|---|---|
-| [`model-router`](https://github.com/lusignan/model-router) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, Layer-3 POLA, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
 | **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS process-group watchdog, SHA-256 preflight gate, Dual-ETA clock & shell-hang firewall |
 | [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `Stop` / CI | Session numeric-provenance verification, query-first absence guards & 12-check Git-preregistered experiment auditing |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index & detached `git worktree` trial-merge receipts |

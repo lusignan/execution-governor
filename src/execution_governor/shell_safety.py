@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -67,6 +68,7 @@ _HOOK_NON_BLOCKING_ARGS: frozenset[str] = frozenset(
         "clock",
         "digest",
         "explain",
+        "record-ratchet",
     }
 )
 _PY_TERMINAL_OPT_TOKENS: frozenset[str] = frozenset(
@@ -101,9 +103,12 @@ _EDIT_TOOL_NAMES: frozenset[str] = frozenset(
         "Write",
         "MultiEdit",
         "apply_patch",
+        "replace",
     }
 )
-_COMMAND_TOOL_NAMES: frozenset[str] = frozenset({"run_command", "execute_command", "Bash"})
+_COMMAND_TOOL_NAMES: frozenset[str] = frozenset(
+    {"run_command", "execute_command", "Bash", "run_shell_command"}
+)
 _TRANSCRIPT_TAIL_BYTES = 262_144
 
 
@@ -643,7 +648,9 @@ def check_shell_hang_hazards(
                     ) or script_name in (
                         "execution_governor.py",
                         "shell_hang_guard.py",
+                        "eutectic_hook.py",
                         "model_stack_router.py",
+                        "suite_dispatch.py",
                         "governor_hook.py",
                     )
                     clean_rem = [a.strip("\"'") for a in rem_args]
@@ -846,6 +853,109 @@ def is_python_command(shell_src: str) -> bool:
         if _PYTHON_BIN_RE.fullmatch(base) or base == "pytest" or base.endswith(".py"):
             return True
     return False
+
+
+def _has_unquoted_stdout_redirect(segment: str) -> bool:
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d and ch == ">":
+            is_amp_redir = i > 0 and segment[i - 1] == "&" and (i == 1 or segment[i - 2] not in (">", "<"))
+            fd_str = ""
+            if not is_amp_redir and i > 0 and segment[i - 1].isdigit():
+                j = i - 1
+                while j > 0 and segment[j - 1].isdigit():
+                    j -= 1
+                if j == 0 or segment[j - 1] in (" ", "\t", "\n", ";", "|", "&", "(", "{"):
+                    fd_str = segment[j:i]
+
+            if fd_str and fd_str != "1":
+                i += 2 if (i + 1 < n and segment[i + 1] == ">") else 1
+                continue
+
+            nxt = segment[i + 1] if i + 1 < n else ""
+            if nxt == "(":
+                i += 1
+                continue
+            if nxt == ">":
+                return True
+            if nxt == "&":
+                k = i + 2
+                while k < n and segment[k] in (" ", "\t"):
+                    k += 1
+                if k < n and (segment[k].isdigit() or segment[k] == "-"):
+                    i += 2
+                    continue
+                if not fd_str and not is_amp_redir and k < n:
+                    return True
+                i += 2
+                continue
+            return True
+        i += 1
+    return False
+
+
+def _segment_has_stdout_redirect_or_quiet(segment: str) -> bool:
+    if _has_unquoted_stdout_redirect(segment):
+        return True
+    stages = _split_pipeline_stages(segment)
+    for stage_idx, stage in enumerate(stages):
+        raw_tokens = tokenize_shell_words(stage)
+        toks = _strip_redirections(raw_tokens)
+        inner, _ = unwrap_runner_tokens(toks)
+        if not inner:
+            continue
+        if stage_idx > 0:
+            cmd_name = Path(inner[0].strip("\"'").replace("\\", "/")).name.lower()
+            if cmd_name == "tee":
+                return True
+        for tok in inner:
+            clean = tok.strip("\"'")
+            if clean in ("-q", "--quiet"):
+                return True
+    return False
+
+
+def check_unredirected_heavy_stdout(cmd: str, cfg: HarnessConfig) -> str | None:
+    """Deny heavy commands lacking stdout file redirection (`>`, `>>`, `tee`) or quiet flags."""
+    if not cfg.require_heavy_log_redirect:
+        return None
+    if not matches_heavy_command(cmd, cfg):
+        return None
+
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    segments = _split_shell_segments(shell_src)
+    heavy_segments = [seg for seg in segments if matches_heavy_command(seg, cfg)]
+    target_segments = heavy_segments if heavy_segments else ([shell_src] if shell_src.strip() else [])
+    for seg in target_segments:
+        if not _segment_has_stdout_redirect_or_quiet(seg):
+            return (
+                "Execution Governor [heavy_cmd.unredirected_stdout]: Heavy command lacks "
+                "stdout file redirection ('>', '>>', '| tee <log>') or a quiet flag ('-q', '--quiet'). "
+                "Redirect output to a log file (e.g., '> .agents/logs/run.log 2>&1') so multi-MB "
+                "output does not enter LLM context."
+            )
+    return None
 
 
 def check_forbid_force_flags(
@@ -1245,7 +1355,45 @@ def check_solo_loop_breaker(
     except OSError:
         return None
 
-    if not (_SWARM_MARKER_RE.search(head_text) or _SWARM_MARKER_RE.search(tail_text)):
+    first_row: dict[str, Any] | None = None
+    for line in head_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            parsed = json.loads(s)
+        except ValueError:
+            break
+        if isinstance(parsed, dict):
+            first_row = parsed
+        break
+
+    is_known_worker = False
+    if first_row is not None:
+        rtype0 = str(first_row.get("type") or "")
+        source0 = str(first_row.get("source") or "")
+        is_sidechain0 = first_row.get("isSidechain") is True
+        step_idx0 = first_row.get("step_index")
+        text0 = _extract_row_text(first_row)
+
+        if rtype0 == "USER_INPUT" or source0 == "USER_EXPLICIT":
+            return None
+        if rtype0 == "user" and not is_sidechain0 and "<swarm_worker>" not in text0:
+            return None
+
+        if (
+            (
+                isinstance(step_idx0, int)
+                and not isinstance(step_idx0, bool)
+                and step_idx0 == 0
+                and rtype0 == "SYSTEM_MESSAGE"
+            )
+            or is_sidechain0
+            or "<swarm_worker>" in text0
+        ):
+            is_known_worker = True
+
+    if not (is_known_worker or _SWARM_MARKER_RE.search(head_text) or _SWARM_MARKER_RE.search(tail_text)):
         return None
 
     board_ts: float | None = _scan_board_ts_from_lines(head_text.splitlines()) if is_truncated else None
@@ -1313,19 +1461,49 @@ def check_solo_loop_breaker(
     return None
 
 
+def _worktree_isolation_env(cfg: HarnessConfig) -> list[tuple[str, str]]:
+    if not cfg.isolate_worktree_ports or cfg.workspace_root is None:
+        return []
+    try:
+        root_res = cfg.workspace_root.resolve()
+        if not (root_res / ".git").is_file():
+            return []
+    except OSError:
+        return []
+    digest = hashlib.sha256(str(root_res).encode("utf-8")).hexdigest()
+    compose_project = f"wt_{digest[:8]}"
+    port_offset = 1000 + (int(digest[:8], 16) % 8000)
+    return [
+        ("COMPOSE_PROJECT_NAME", compose_project),
+        ("GOVERNOR_WORKTREE_PORT_OFFSET", str(port_offset)),
+    ]
+
+
 def inject_required_env(cmd: str, cfg: HarnessConfig) -> str | None:
-    """Inject missing `cfg.required_env` assignments onto Python/pytest/`uv run` shell commands."""
-    if not cfg.required_env:
-        return None
+    """Inject missing `cfg.required_env` and optional linked-worktree isolation assignments."""
     shell_src, _ = strip_heredoc_bodies(cmd)
-    if not is_python_command(shell_src):
+    if not shell_src.strip():
+        return None
+
+    desired: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    if cfg.required_env and is_python_command(shell_src):
+        for k, v in cfg.required_env:
+            key = k.strip()
+            if key and key not in seen_keys:
+                seen_keys.add(key)
+                desired.append((key, v))
+
+    for k, v in _worktree_isolation_env(cfg):
+        if k not in seen_keys:
+            seen_keys.add(k)
+            desired.append((k, v))
+
+    if not desired:
         return None
 
     missing: list[tuple[str, str]] = []
-    for k, v in cfg.required_env:
-        key = k.strip()
-        if not key:
-            continue
+    for key, v in desired:
         if re.search(rf"(?<![A-Za-z0-9_]){re.escape(key)}=", shell_src) is None:
             missing.append((key, v))
     if not missing:

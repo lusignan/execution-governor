@@ -1,8 +1,8 @@
 {
   "name": "execution-governor",
   "displayName": "Execution Governor",
-  "version": "0.1.0",
-  "description": "Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, and shell hang guard for Google Antigravity and Claude Code (0 LLM tokens, pure Python stdlib).",
+  "version": "0.2.0",
+  "description": "Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, ratchet stall breaker, and shell hang guard for Google Antigravity, Claude Code, and Gemini CLI (0 LLM tokens, pure Python stdlib).",
   "author": {
     "name": "Zac de Lusignan",
     "url": "https://github.com/lusignan"

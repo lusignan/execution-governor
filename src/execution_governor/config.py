@@ -48,6 +48,9 @@ CANONICAL_KEYS: frozenset[str] = frozenset(
         "max_worker_solo_seconds",
         "enable_global_shell_hang_guard",
         "required_env",
+        "require_heavy_log_redirect",
+        "isolate_worktree_ports",
+        "max_ratchet_discards",
     }
 )
 
@@ -77,6 +80,9 @@ class HarnessConfig:
     max_worker_solo_seconds: int = 2700
     enable_global_shell_hang_guard: bool = True
     required_env: tuple[tuple[str, str], ...] = DEFAULT_REQUIRED_ENV
+    require_heavy_log_redirect: bool = False
+    isolate_worktree_ports: bool = False
+    max_ratchet_discards: int = 0
     workspace_root: Path | None = None
     sources: tuple[str, ...] = ()
     config_warnings: tuple[str, ...] = ()
@@ -110,6 +116,9 @@ class HarnessConfig:
             "max_worker_solo_seconds": self.max_worker_solo_seconds,
             "enable_global_shell_hang_guard": self.enable_global_shell_hang_guard,
             "required_env": dict(self.required_env),
+            "require_heavy_log_redirect": self.require_heavy_log_redirect,
+            "isolate_worktree_ports": self.isolate_worktree_ports,
+            "max_ratchet_discards": self.max_ratchet_discards,
             "workspace_root": str(self.workspace_root) if self.workspace_root is not None else None,
             "sources": list(self.sources),
             "config_warnings": list(self.config_warnings),
@@ -155,7 +164,7 @@ def _apply_layer(
                 values[key] = int(val)
             else:
                 warnings.append(f"{source}: invalid value for '{key}'")
-        elif key in ("host_max_cores", "preflight_max_age_seconds"):
+        elif key in ("host_max_cores", "preflight_max_age_seconds", "max_ratchet_discards"):
             if _is_int(val) and int(val) >= 0:
                 values[key] = int(val)
             else:
@@ -171,7 +180,12 @@ def _apply_layer(
                 values[key] = float(val)
             else:
                 warnings.append(f"{source}: invalid value for '{key}'")
-        elif key in ("prefer_performance_cores", "enable_global_shell_hang_guard"):
+        elif key in (
+            "prefer_performance_cores",
+            "enable_global_shell_hang_guard",
+            "require_heavy_log_redirect",
+            "isolate_worktree_ports",
+        ):
             if isinstance(val, bool):
                 values[key] = val
             else:
@@ -233,6 +247,9 @@ def _default_values() -> dict[str, Any]:
         "max_worker_solo_seconds": 2700,
         "enable_global_shell_hang_guard": True,
         "required_env": DEFAULT_REQUIRED_ENV,
+        "require_heavy_log_redirect": False,
+        "isolate_worktree_ports": False,
+        "max_ratchet_discards": 0,
     }
 
 
@@ -289,6 +306,9 @@ def load_harness_config_files(
         max_worker_solo_seconds=values["max_worker_solo_seconds"],
         enable_global_shell_hang_guard=values["enable_global_shell_hang_guard"],
         required_env=values["required_env"],
+        require_heavy_log_redirect=values["require_heavy_log_redirect"],
+        isolate_worktree_ports=values["isolate_worktree_ports"],
+        max_ratchet_discards=values["max_ratchet_discards"],
         workspace_root=workspace_root,
         sources=tuple(sources),
         config_warnings=tuple(warnings),
