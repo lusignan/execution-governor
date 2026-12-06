@@ -4,7 +4,7 @@
 
 # Execution Governor
 
-**Zero-dependency physical-execution control plane, host-singleton CPU/RAM lease broker, SHA-256 dirty-tree preflight gate, immutable Dual-ETA schedule clock, ratchet stall breaker, and shell hang guard for Google Antigravity, Claude Code, and Gemini CLI (`0` LLM tokens, pure Python 3.9+ stdlib).**
+Parallel coding agents fail on physical host limits long before model capability saturates: concurrent worktrees oversubscribe CPU and RAM, collide on ports, launch multi-hour runs on dirty source trees, flood context windows with unredirected stdout, or hang on bare REPLs. **`execution-governor`** is a zero-dependency Python 3.9+ stdlib control plane enforcing cross-repo `fcntl`/`msvcrt` CPU and RAM leases, Apple Silicon P-core detection, a live RSS `SIGTERM -> SIGKILL` watchdog, SHA-256 dirty-tree preflight gates, and model-actionable JSON tool-boundary denials at **`0.240 ms` warm p50** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/execution-governor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/execution-governor/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
 </p>
 
-Long-running agentic engineering sessions fail on physical execution invariants long before model intelligence runs out: multiple workspaces oversubscribe host RAM and CPU simultaneously, edits slip past unverified source trees into multi-hour runs, verbose heavy commands flood LLM context with multi-MB stdout, parallel git worktrees collide on container names and ports, open-loop optimization spins past diminishing returns, inline shells hang on bare REPLs or open-stdin hooks, cleanup blocks delete protected artifacts, and status updates silently reset slipped deadlines. `execution-governor` enforces deterministic runtime controls across `PreInvocation`, `PreToolUse` / `BeforeTool`, `PostToolUse` / `AfterTool`, and `Stop` hooks with zero external packages and zero LLM calls.
+Runs deterministically across `PreInvocation` / `UserPromptSubmit`, `PreToolUse` / `BeforeTool`, `PostToolUse` / `AfterTool`, and `Stop` hooks in **Google Antigravity**, **Claude Code**, and **Gemini CLI** with zero external packages.
 
 ---
 
@@ -76,11 +76,59 @@ execution-governor explain --pretty --harness claude-code --command "python3"
 
 Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agents/harness.json` in your repository root (linked git worktrees inherit the main repository's `.agents/harness.json` automatically and may layer overrides on top). Optional hard wall-clock deadlines live in `.agents/swarm_budget.json` (see [`examples/swarm-budget.example.json`](examples/swarm-budget.example.json)).
 
-### 4. Register in Google Antigravity, Claude Code, or Gemini CLI
+### 4. Register in Google Antigravity, Claude Code & Gemini CLI
 
 - **Google Antigravity:** Clone into `~/.gemini/config/plugins/execution-governor`. Antigravity loads `plugin.json`, `hooks.json`, `rules/AGENTS.md`, and `skills/governed-campaign/SKILL.md` automatically.
-- **Claude Code:** Register `python3 /path/to/execution-governor/hooks/governor_hook.py` under `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `Stop` in `.claude/settings.json`.
-- **Gemini CLI:** Register `python3 /path/to/execution-governor/hooks/governor_hook.py` under `BeforeTool`, `AfterTool`, and `BeforeToolSelection` in `.gemini/settings.json`.
+- **Claude Code (`.claude/settings.json`):**
+  ```json
+  {
+    "hooks": {
+      "UserPromptSubmit": [
+        {
+          "matcher": ".*",
+          "hooks": [{"type": "command", "command": "python3 /path/to/execution-governor/hooks/governor_hook.py", "timeout": 10}]
+        }
+      ],
+      "PreToolUse": [
+        {
+          "matcher": "Bash|Edit|MultiEdit|Write",
+          "hooks": [{"type": "command", "command": "python3 /path/to/execution-governor/hooks/governor_hook.py", "timeout": 10}]
+        }
+      ],
+      "PostToolUse": [
+        {
+          "matcher": "Bash|Edit|MultiEdit|Write",
+          "hooks": [{"type": "command", "command": "python3 /path/to/execution-governor/hooks/governor_hook.py", "timeout": 10}]
+        }
+      ],
+      "Stop": [
+        {
+          "matcher": ".*",
+          "hooks": [{"type": "command", "command": "python3 /path/to/execution-governor/hooks/governor_hook.py", "timeout": 10}]
+        }
+      ]
+    }
+  }
+  ```
+- **Gemini CLI (`.gemini/settings.json`):**
+  ```json
+  {
+    "hooks": {
+      "BeforeTool": [
+        {
+          "matcher": ".*",
+          "hooks": [{"type": "command", "command": "python3 /path/to/execution-governor/hooks/governor_hook.py", "timeout": 10}]
+        }
+      ],
+      "AfterTool": [
+        {
+          "matcher": ".*",
+          "hooks": [{"type": "command", "command": "python3 /path/to/execution-governor/hooks/governor_hook.py", "timeout": 10}]
+        }
+      ]
+    }
+  }
+  ```
 
 ---
 
@@ -102,10 +150,18 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 
 ---
 
+## Cloud CI/CD, JSONL Transcript Awareness & MCP Interoperability
+
+- **Containerized CI/CD & Multi-Worktree Isolation:** Pure Python 3.9+ stdlib (`dependencies = []`, `mypy --strict` across `9` source modules) runs identically across local macOS/Linux/Windows hosts and `GitHub Actions`, `Azure DevOps`, or `Docker` CI runners. When `isolate_worktree_ports` is enabled, linked git worktrees automatically receive deterministic `COMPOSE_PROJECT_NAME` and `GOVERNOR_WORKTREE_PORT_OFFSET` injections to prevent container and port collisions.
+- **JSONL Session Inspection & Structured Outputs:** Parses Antigravity and Claude Code `JSONL` transcripts (`transcript.jsonl` / `transcript_full.jsonl`) to distinguish root prompts from worker probe loops and audit slipped `Stop` updates, while exposing `--json` telemetry on `reserve status`, `clock status`, and `explain`.
+- **MCP Tool-Server Coexistence:** Enforces shell, preflight, and artifact boundaries alongside `MCP` tool servers either standalone via `hooks/governor_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
+
+---
+
 ## Measured Latency Benchmarks (`benchmarks/bench_governor.py`)
 
 <!-- BENCHMARK_TABLE_START -->
-Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0`. Warm in-process `decide()` evaluates absent-config no-ops in `0.029 ms` p50 (`0.064 ms` p99) and aggregates `0.240 ms` p50 (`0.907 ms` p99) across `1,800` iterations; cold standalone subprocess hook invocations are dominated by Python interpreter startup:
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0`. Warm in-process `decide()` evaluates absent-config no-ops in `0.029 ms` p50 (`0.064 ms` p99) and aggregates **`0.240 ms` p50** (`0.831 ms` p95, **`0.907 ms` p99**) across `1,800` iterations (`41` unit tests, `5,974` `src/` LOC, `mypy --strict` pass, `0` LLM tokens); cold standalone subprocess hook invocations are dominated by Python interpreter startup:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
@@ -135,15 +191,17 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-plan
 
 ---
 
-## Related Control-Plane Packages
+## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
-|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Role-separated multi-LLM alloy assignment, Layer-3 POLA & test locks, `Builder != Auditor` AST audit packets, cache hysteresis & pace-deficit quota state machine |
-| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall circuit breaker, worktree port isolation & Dual-ETA clock |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout data vault lock, monotonic trial counter + deflated z-hurdles, session numeric-provenance verification, query-first guards & 15-check Git-preregistered auditing |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index, anti-Goodhart test-integrity gate, LOC delta budget & detached `git worktree` trial-merge receipts |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard immutability guards |
+| Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) | Latency & Suite |
+|---|---|---|---|
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Asymmetric multi-model role routing, prefix-cache hysteresis, POLA sandboxes, `Builder != Auditor` AST audit packets & JSONL replay | `0.476 ms` p50 · `136` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol-graph diffing, mock-aware 1-hop test selection, anti-Goodhart test-integrity gate & detached `git worktree` trial merges | `<25 ms` gate (`4.05 ms` p50) · `36` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-vault locks, monotonic trial ledger + anti-noise deflated `z`-hurdles, session numeric/citation provenance & 15-check Git ancestry auditing | `0.228 ms` p50 · `72` tests |
+| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall breaker & worktree port isolation | `0.240 ms` p50 · `41` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`3.04 ms` hook p50) · `24` tests |
+
+---
 
 ## License
 
