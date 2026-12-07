@@ -161,7 +161,7 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 ## Measured Latency Benchmarks (`benchmarks/bench_governor.py`)
 
 <!-- BENCHMARK_TABLE_START -->
-Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0`. Warm in-process `decide()` evaluates absent-config no-ops in `0.029 ms` p50 (`0.064 ms` p99) and aggregates **`0.240 ms` p50** (`0.831 ms` p95, **`0.907 ms` p99**) across `1,800` iterations (`41` unit tests, `5,974` `src/` LOC, `mypy --strict` pass, `0` LLM tokens); cold standalone subprocess hook invocations are dominated by Python interpreter startup:
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0`. Warm in-process `decide()` evaluates absent-config no-ops in `0.029 ms` p50 (`0.064 ms` p99) and aggregates **`0.240 ms` p50** (`0.831 ms` p95, **`0.907 ms` p99**) across `1,800` iterations (`42` unit tests, `6,081` `src/` LOC, `mypy --strict` pass, `0` LLM tokens); cold standalone subprocess hook invocations are dominated by Python interpreter startup:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
@@ -195,11 +195,11 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-plan
 
 | Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) | Latency & Suite |
 |---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Asymmetric multi-model role routing, prefix-cache hysteresis, POLA sandboxes, `Builder != Auditor` AST audit packets & JSONL replay | `0.476 ms` p50 · `136` tests |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Asymmetric multi-model role routing, prefix-cache hysteresis, POLA sandboxes, `Builder != Auditor` AST audit packets & JSONL replay | `0.476 ms` p50 · `140` tests |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol-graph diffing, mock-aware 1-hop test selection, anti-Goodhart test-integrity gate & detached `git worktree` trial merges | `<25 ms` gate (`4.05 ms` p50) · `36` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-vault locks, monotonic trial ledger + anti-noise deflated `z`-hurdles, session numeric/citation provenance & 15-check Git ancestry auditing | `0.228 ms` p50 · `72` tests |
-| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall breaker & worktree port isolation | `0.240 ms` p50 · `41` tests |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`3.04 ms` hook p50) · `24` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-vault locks, monotonic trial ledger + anti-noise deflated `z`-hurdles, session numeric/citation provenance & 15-check Git ancestry auditing | `0.228 ms` p50 · `74` tests |
+| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall breaker & worktree port isolation | `0.240 ms` p50 · `42` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`3.04 ms` hook p50) · `25` tests |
 
 ---
 
