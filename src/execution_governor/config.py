@@ -41,6 +41,7 @@ CANONICAL_KEYS: frozenset[str] = frozenset(
         "preflight_max_age_seconds",
         "watched_source_globs",
         "heavy_command_patterns",
+        "heavy_script_globs",
         "forbid_force_flags",
         "protected_output_dirs",
         "frozen_eval_metrics",
@@ -49,6 +50,7 @@ CANONICAL_KEYS: frozenset[str] = frozenset(
         "enable_global_shell_hang_guard",
         "required_env",
         "require_heavy_log_redirect",
+        "require_lease_for_heavy_commands",
         "isolate_worktree_ports",
         "max_ratchet_discards",
     }
@@ -73,6 +75,7 @@ class HarnessConfig:
     preflight_max_age_seconds: int = 86400
     watched_source_globs: tuple[str, ...] = DEFAULT_WATCHED_SOURCE_GLOBS
     heavy_command_patterns: tuple[str, ...] = ()
+    heavy_script_globs: tuple[str, ...] = ()
     forbid_force_flags: tuple[str, ...] = DEFAULT_FORBID_FORCE_FLAGS
     protected_output_dirs: tuple[str, ...] = DEFAULT_PROTECTED_OUTPUT_DIRS
     frozen_eval_metrics: tuple[str, ...] = ()
@@ -81,6 +84,7 @@ class HarnessConfig:
     enable_global_shell_hang_guard: bool = True
     required_env: tuple[tuple[str, str], ...] = DEFAULT_REQUIRED_ENV
     require_heavy_log_redirect: bool = False
+    require_lease_for_heavy_commands: bool = False
     isolate_worktree_ports: bool = False
     max_ratchet_discards: int = 0
     workspace_root: Path | None = None
@@ -109,6 +113,7 @@ class HarnessConfig:
             "preflight_max_age_seconds": self.preflight_max_age_seconds,
             "watched_source_globs": list(self.watched_source_globs),
             "heavy_command_patterns": list(self.heavy_command_patterns),
+            "heavy_script_globs": list(self.heavy_script_globs),
             "forbid_force_flags": list(self.forbid_force_flags),
             "protected_output_dirs": list(self.protected_output_dirs),
             "frozen_eval_metrics": list(self.frozen_eval_metrics),
@@ -117,6 +122,7 @@ class HarnessConfig:
             "enable_global_shell_hang_guard": self.enable_global_shell_hang_guard,
             "required_env": dict(self.required_env),
             "require_heavy_log_redirect": self.require_heavy_log_redirect,
+            "require_lease_for_heavy_commands": self.require_lease_for_heavy_commands,
             "isolate_worktree_ports": self.isolate_worktree_ports,
             "max_ratchet_discards": self.max_ratchet_discards,
             "workspace_root": str(self.workspace_root) if self.workspace_root is not None else None,
@@ -184,6 +190,7 @@ def _apply_layer(
             "prefer_performance_cores",
             "enable_global_shell_hang_guard",
             "require_heavy_log_redirect",
+            "require_lease_for_heavy_commands",
             "isolate_worktree_ports",
         ):
             if isinstance(val, bool):
@@ -198,6 +205,7 @@ def _apply_layer(
         elif key in (
             "watched_source_globs",
             "heavy_command_patterns",
+            "heavy_script_globs",
             "forbid_force_flags",
             "protected_output_dirs",
             "frozen_eval_metrics",
@@ -240,6 +248,7 @@ def _default_values() -> dict[str, Any]:
         "preflight_max_age_seconds": 86400,
         "watched_source_globs": DEFAULT_WATCHED_SOURCE_GLOBS,
         "heavy_command_patterns": (),
+        "heavy_script_globs": (),
         "forbid_force_flags": DEFAULT_FORBID_FORCE_FLAGS,
         "protected_output_dirs": DEFAULT_PROTECTED_OUTPUT_DIRS,
         "frozen_eval_metrics": (),
@@ -248,6 +257,7 @@ def _default_values() -> dict[str, Any]:
         "enable_global_shell_hang_guard": True,
         "required_env": DEFAULT_REQUIRED_ENV,
         "require_heavy_log_redirect": False,
+        "require_lease_for_heavy_commands": False,
         "isolate_worktree_ports": False,
         "max_ratchet_discards": 0,
     }
@@ -299,6 +309,7 @@ def load_harness_config_files(
         preflight_max_age_seconds=values["preflight_max_age_seconds"],
         watched_source_globs=values["watched_source_globs"],
         heavy_command_patterns=values["heavy_command_patterns"],
+        heavy_script_globs=values["heavy_script_globs"],
         forbid_force_flags=values["forbid_force_flags"],
         protected_output_dirs=values["protected_output_dirs"],
         frozen_eval_metrics=values["frozen_eval_metrics"],
@@ -307,6 +318,7 @@ def load_harness_config_files(
         enable_global_shell_hang_guard=values["enable_global_shell_hang_guard"],
         required_env=values["required_env"],
         require_heavy_log_redirect=values["require_heavy_log_redirect"],
+        require_lease_for_heavy_commands=values["require_lease_for_heavy_commands"],
         isolate_worktree_ports=values["isolate_worktree_ports"],
         max_ratchet_discards=values["max_ratchet_discards"],
         workspace_root=workspace_root,

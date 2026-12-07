@@ -33,6 +33,7 @@ from execution_governor.shell_safety import (
     check_protected_dir_delete_edit,
     check_shell_hang_hazards,
     check_solo_loop_breaker,
+    check_unleased_heavy_command,
     check_unredirected_heavy_stdout,
     inject_required_env,
 )
@@ -592,6 +593,19 @@ def explain_decision(
                 rule_id="ratchet.stall_human_review_required",
                 reason=ratchet_reason,
                 wire_response=_deny_response(harness, ratchet_reason),
+                workspace_root=root_str,
+                config_warnings=warnings,
+            )
+
+        lease_cmd_reason = check_unleased_heavy_command(cmd, cfg, last_user_input)
+        if lease_cmd_reason is not None:
+            return GovernorDecision(
+                harness=harness,
+                event=norm_event,
+                action="deny",
+                rule_id="lease.unleased_heavy_command_denied",
+                reason=lease_cmd_reason,
+                wire_response=_deny_response(harness, lease_cmd_reason),
                 workspace_root=root_str,
                 config_warnings=warnings,
             )

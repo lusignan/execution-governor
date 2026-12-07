@@ -936,6 +936,53 @@ def _segment_has_stdout_redirect_or_quiet(segment: str) -> bool:
     return False
 
 
+def _segment_uses_lease_wrapper(segment: str) -> bool:
+    """Return True when a command segment runs under an execution-governor reserve run lease."""
+    stages = _split_pipeline_stages(segment)
+    for stage in stages:
+        raw_tokens = tokenize_shell_words(stage)
+        toks = _strip_redirections(raw_tokens)
+        i = 0
+        while i < len(toks):
+            tok = toks[i].strip("\"'")
+            if tok in _COMPOUND_KEYWORDS or tok == "env" or _ENV_ASSIGN_RE.match(tok):
+                i += 1
+                continue
+            break
+        cur = toks[i:]
+        if _unwrap_reserve_run(cur) is not None:
+            return True
+    return False
+
+
+def check_unleased_heavy_command(
+    cmd: str,
+    cfg: HarnessConfig,
+    last_user_input: str = "",
+) -> str | None:
+    """Deny unleased heavy commands when `require_lease_for_heavy_commands` is enabled."""
+    if not cfg.require_lease_for_heavy_commands:
+        return None
+    low_in = last_user_input.lower()
+    if "[allow-unleased]" in low_in or "[bypass-governor]" in low_in:
+        return None
+    if not matches_heavy_command(cmd, cfg):
+        return None
+
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    segments = _split_shell_segments(shell_src)
+    heavy_segments = [seg for seg in segments if matches_heavy_command(seg, cfg)]
+    target_segments = heavy_segments if heavy_segments else ([shell_src] if shell_src.strip() else [])
+    for seg in target_segments:
+        if not _segment_uses_lease_wrapper(seg):
+            return (
+                "Execution Governor [lease.unleased_heavy_command_denied]: Heavy command is not "
+                "wrapped in a host CPU/RAM compute lease. Prefix the command with "
+                "`execution-governor reserve run <NAME> -- <CMD>` (or pass [allow-unleased])."
+            )
+    return None
+
+
 def check_unredirected_heavy_stdout(cmd: str, cfg: HarnessConfig) -> str | None:
     """Deny heavy commands lacking stdout file redirection (`>`, `>>`, `tee`) or quiet flags."""
     if not cfg.require_heavy_log_redirect:

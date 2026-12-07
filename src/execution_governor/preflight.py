@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -67,8 +69,23 @@ def _strip_heredoc_bodies_fast(cmd: str) -> str:
     return "\n".join(shell_lines)
 
 
+def _glob_matches_posix(path_str: str, pattern: str) -> bool:
+    """Match a normalized POSIX path against a glob supporting `**` segments."""
+    norm_path = posixpath.normpath(path_str.replace("\\", "/")).lstrip("./")
+    norm_pat = pattern.replace("\\", "/").strip().lstrip("./")
+    if not norm_path or not norm_pat:
+        return False
+    if fnmatch.fnmatchcase(norm_path, norm_pat):
+        return True
+    if "/**/" in norm_pat:
+        collapsed = norm_pat.replace("/**/", "/")
+        if fnmatch.fnmatchcase(norm_path, collapsed):
+            return True
+    return norm_pat.startswith("**/") and fnmatch.fnmatchcase(norm_path, norm_pat[3:])
+
+
 def matches_heavy_command(cmd: str, cfg: HarnessConfig) -> bool:
-    """Return True if `cmd` matches any regex pattern in `cfg.heavy_command_patterns`."""
+    """Return True if `cmd` matches any regex in `heavy_command_patterns` or glob in `heavy_script_globs`."""
     for pat in cfg.heavy_command_patterns:
         if not pat.strip():
             continue
@@ -77,6 +94,23 @@ def matches_heavy_command(cmd: str, cfg: HarnessConfig) -> bool:
                 return True
         except re.error:
             continue
+    if cfg.heavy_script_globs:
+        try:
+            tokens = shlex.split(cmd, posix=True)
+        except ValueError:
+            tokens = cmd.split()
+        for raw_tok in tokens:
+            tok = raw_tok.strip("\"'`")
+            if not tok or tok.startswith("-"):
+                continue
+            norm_tok = tok.replace("\\", "/")
+            if cfg.workspace_root is not None:
+                ws_prefix = cfg.workspace_root.as_posix().rstrip("/") + "/"
+                if norm_tok.startswith(ws_prefix):
+                    norm_tok = norm_tok[len(ws_prefix) :]
+            for gpat in cfg.heavy_script_globs:
+                if gpat.strip() and _glob_matches_posix(norm_tok, gpat):
+                    return True
     return False
 
 

@@ -564,6 +564,59 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             already = "COMPOSE_PROJECT_NAME=custom GOVERNOR_WORKTREE_PORT_OFFSET=2500 docker compose up"
             self.assertIsNone(inject_required_env(already, cfg_a))
 
+    def test_heavy_script_globs_and_require_lease_for_heavy_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True)
+            (repo / ".agents/harness.json").write_text(
+                json.dumps(
+                    {
+                        "heavy_script_globs": ["pipelines/**/run_*.py"],
+                        "require_lease_for_heavy_commands": True,
+                        "require_heavy_log_redirect": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Unleased heavy glob match is denied
+            d_unleased = explain_decision(
+                agy_cmd_payload("python3 pipelines/vnext/run_stage_11.py > run.log 2>&1", repo)
+            )
+            self.assertEqual(d_unleased.action, "deny")
+            self.assertEqual(d_unleased.rule_id, "lease.unleased_heavy_command_denied")
+
+            # Unleased with [allow-unleased] passes lease gate (and checks redirect)
+            d_override = explain_decision(
+                {
+                    **agy_cmd_payload("python3 pipelines/vnext/run_stage_11.py > run.log 2>&1", repo),
+                    "lastUserInput": "[allow-unleased] run quick check",
+                }
+            )
+            self.assertNotEqual(d_override.rule_id, "lease.unleased_heavy_command_denied")
+
+            # Leased heavy command without redirect still hits stdout redirect guard
+            d_noredir = explain_decision(
+                agy_cmd_payload(
+                    "execution-governor reserve run stage11 -- python3 pipelines/vnext/run_stage_11.py",
+                    repo,
+                )
+            )
+            self.assertEqual(d_noredir.action, "deny")
+            self.assertEqual(d_noredir.rule_id, "heavy_cmd.unredirected_stdout")
+
+            # Leased + redirected heavy command clears both lease and redirect gates
+            d_ok = explain_decision(
+                agy_cmd_payload(
+                    "execution-governor reserve run stage11 -- python3 pipelines/vnext/run_stage_11.py > run.log 2>&1",
+                    repo,
+                )
+            )
+            self.assertNotIn(
+                d_ok.rule_id,
+                ("lease.unleased_heavy_command_denied", "heavy_cmd.unredirected_stdout"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
