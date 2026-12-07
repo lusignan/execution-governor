@@ -5,19 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "execution-governor"
 version = "0.2.0"
-description = "Cross-repo fcntl/msvcrt CPU & RAM lease broker, Apple Silicon P-core detection, RSS watchdog & SHA-256 dirty-tree preflight circuit gate"
+description = "Run parallel coding agents without host OOM lockups: cross-repo CPU/RAM lease broker, Apple Silicon P-core detection & live RSS watchdog"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
+    "claude-code",
+    "antigravity",
+    "gemini-cli",
     "ai-agents",
     "agent-harness",
     "resource-management",
     "systems-programming",
-    "claude-code",
-    "gemini-cli",
-    "antigravity",
     "zero-dependencies",
     "developer-tools",
 ]
