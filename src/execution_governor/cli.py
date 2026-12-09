@@ -10,16 +10,14 @@ from typing import Any
 
 from execution_governor.adapters import ALLOW_ANTIGRAVITY, ALLOW_EMPTY, decide, explain_decision
 from execution_governor.broker import (
-    load_active_leases,
     reserve_adopt,
     reserve_run,
+    reserve_status_summary,
     resolve_lease_dir,
 )
 from execution_governor.config import (
     HarnessConfig,
     discover_harness_config,
-    effective_host_max_cores,
-    effective_host_max_ram_gib,
 )
 from execution_governor.preflight import compute_tree_digest, stamp_preflight
 from execution_governor.schedule import (
@@ -61,10 +59,11 @@ def _cmd_reserve(argv: list[str]) -> int:
         print(
             "usage: execution-governor reserve {run|adopt|status} ...\n"
             "  run <NAME> [--cores N] [--limit-gib G] [--member-limit-mib M] "
-            "[--max-wait S] [--poll-seconds P] [--watchdog-poll-seconds W] [--reads R] [--root DIR] -- <CMD...>\n"
+            "[--max-wait S] [--poll-seconds P] [--watchdog-poll-seconds W] [--reads R] "
+            "[--allow-ratchet] [--root DIR] -- <CMD...>\n"
             "  adopt <NAME> [--cores N] [--limit-gib G] [--member-limit-mib M] "
             "[--watchdog-poll-seconds W] [--root DIR] <PGID...>\n"
-            "  status [--json] [--lease-dir DIR]"
+            "  status [--json] [--root DIR] [--lease-dir DIR]"
         )
         return 0
 
@@ -74,19 +73,14 @@ def _cmd_reserve(argv: list[str]) -> int:
     if sub == "status":
         parser = argparse.ArgumentParser(prog="execution-governor reserve status")
         parser.add_argument("--json", action="store_true", dest="as_json")
+        parser.add_argument("--root", "--cwd", dest="root", default=None)
         parser.add_argument("--lease-dir", default=None)
         args = parser.parse_args(rest)
         lease_dir = Path(args.lease_dir).expanduser() if args.lease_dir else resolve_lease_dir()
-        leases = load_active_leases(lease_dir=lease_dir, reap=True)
-        cfg = HarnessConfig()
-        summary: dict[str, Any] = {
-            "lease_dir": str(lease_dir),
-            "host_core_budget": effective_host_max_cores(cfg),
-            "host_ram_budget_gib": effective_host_max_ram_gib(cfg),
-            "used_cores": sum(item.cores for item in leases),
-            "used_ram_gib": round(sum(item.limit_gib for item in leases), 3),
-            "active_leases": [item.to_dict() for item in leases],
-        }
+        search_dir = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+        cfg = discover_harness_config(cwd=str(search_dir)) or HarnessConfig(workspace_root=search_dir)
+        summary = reserve_status_summary(lease_dir=lease_dir, cfg=cfg, reap=True)
+        active_leases: list[dict[str, Any]] = summary["active_leases"]
         if args.as_json:
             print(json.dumps(summary, indent=2, sort_keys=True))
         else:
@@ -95,14 +89,14 @@ def _cmd_reserve(argv: list[str]) -> int:
                 f"Cores: {summary['used_cores']}/{summary['host_core_budget']} | "
                 f"RAM: {summary['used_ram_gib']:.2f}/{summary['host_ram_budget_gib']:.2f} GiB"
             )
-            if not leases:
+            if not active_leases:
                 print("Active leases: none")
             else:
-                for item in leases:
+                for item in active_leases:
                     print(
-                        f"  - {item.name} (id={item.lease_id}, pid={item.holder_pid}, "
-                        f"cores={item.cores}, limit={item.limit_gib:g} GiB, "
-                        f"pgids={item.covered_pgids}, repo={item.repo_root})"
+                        f"  - {item['name']} (id={item['lease_id']}, pid={item['holder_pid']}, "
+                        f"cores={item['cores']}, limit={float(item['limit_gib']):g} GiB, "
+                        f"pgids={item['covered_pgids']}, repo={item['repo_root']})"
                     )
         return 0
 
@@ -114,7 +108,7 @@ def _cmd_reserve(argv: list[str]) -> int:
         else:
             head = rest
             child_cmd = []
-        parser = argparse.ArgumentParser(prog="execution-governor reserve run")
+        parser = argparse.ArgumentParser(prog="execution-governor reserve run", allow_abbrev=False)
         parser.add_argument("name")
         parser.add_argument("--cores", type=int, default=None)
         parser.add_argument("--limit-gib", type=float, default=None)
@@ -123,6 +117,7 @@ def _cmd_reserve(argv: list[str]) -> int:
         parser.add_argument("--poll-seconds", type=float, default=None)
         parser.add_argument("--watchdog-poll-seconds", type=float, default=0.2)
         parser.add_argument("--reads", type=int, default=4)
+        parser.add_argument("--allow-ratchet", action="store_true")
         parser.add_argument("--root", default=None)
         parser.add_argument("--lease-dir", default=None)
         args = parser.parse_args(head)
@@ -143,6 +138,7 @@ def _cmd_reserve(argv: list[str]) -> int:
             poll_seconds=args.poll_seconds,
             watchdog_poll_seconds=args.watchdog_poll_seconds,
             reads=args.reads,
+            allow_ratchet=args.allow_ratchet,
             lease_dir=opt_lease_dir,
             log=lambda msg: print(msg, file=sys.stderr),
         )
@@ -251,14 +247,18 @@ def _cmd_clock(argv: list[str]) -> int:
 
 
 def _cmd_record_ratchet(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="execution-governor record-ratchet")
-    parser.add_argument("--status", required=True, choices=("keep", "discard", "reset"))
+    parser = argparse.ArgumentParser(prog="execution-governor record-ratchet", allow_abbrev=False)
+    parser.add_argument("--status", required=True, choices=("keep", "discard", "reset", "infra", "typo"))
     parser.add_argument("--metric", type=float, default=None)
     parser.add_argument("--note", default="")
     parser.add_argument("--cwd", "--root", dest="cwd", default=None)
     args = parser.parse_args(argv)
-    root, _ = _resolve_root_and_cfg(args.cwd)
-    rec = record_ratchet_outcome(root, args.status, metric=args.metric, note=args.note)
+    root, cfg = _resolve_root_and_cfg(args.cwd)
+    try:
+        rec = record_ratchet_outcome(root, args.status, metric=args.metric, note=args.note, cfg=cfg)
+    except ValueError as exc:
+        print(f"execution-governor record-ratchet: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(rec, indent=2, sort_keys=True))
     return 0
 

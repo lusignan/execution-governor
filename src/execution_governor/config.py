@@ -20,10 +20,18 @@ DEFAULT_PROTECTED_OUTPUT_DIRS: tuple[str, ...] = ("artifacts", "data/predictions
 DEFAULT_REQUIRED_ENV: tuple[tuple[str, str], ...] = (
     ("OMP_NUM_THREADS", "1"),
     ("OPENBLAS_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("NUMEXPR_NUM_THREADS", "1"),
+    ("BLIS_NUM_THREADS", "1"),
     ("VECLIB_MAXIMUM_THREADS", "1"),
+    ("RAYON_NUM_THREADS", "1"),
     ("POLARS_MAX_THREADS", "1"),
     ("PYTHONHASHSEED", "0"),
 )
+
+DEFAULT_MAX_RATCHET_TRIALS_PER_RESET: int = 6
+DEFAULT_MIN_RATCHET_HEAVY_DURATION_SECONDS: float = 5.0
+DEFAULT_MAX_CONSECUTIVE_RATCHET_INFRA: int = 3
 
 CANONICAL_KEYS: frozenset[str] = frozenset(
     {
@@ -53,6 +61,9 @@ CANONICAL_KEYS: frozenset[str] = frozenset(
         "require_lease_for_heavy_commands",
         "isolate_worktree_ports",
         "max_ratchet_discards",
+        "max_ratchet_trials_per_reset",
+        "min_ratchet_heavy_duration_seconds",
+        "max_consecutive_ratchet_infra",
     }
 )
 
@@ -87,9 +98,24 @@ class HarnessConfig:
     require_lease_for_heavy_commands: bool = False
     isolate_worktree_ports: bool = False
     max_ratchet_discards: int = 0
+    max_ratchet_trials_per_reset: int | None = None
+    min_ratchet_heavy_duration_seconds: float = DEFAULT_MIN_RATCHET_HEAVY_DURATION_SECONDS
+    max_consecutive_ratchet_infra: int = DEFAULT_MAX_CONSECUTIVE_RATCHET_INFRA
     workspace_root: Path | None = None
     sources: tuple[str, ...] = ()
     config_warnings: tuple[str, ...] = ()
+
+    @property
+    def effective_max_ratchet_trials_per_reset(self) -> int:
+        """Return effective per-reset ratchet trial budget (auto-default 6 when discards enabled)."""
+        if self.max_ratchet_trials_per_reset is not None:
+            return max(0, int(self.max_ratchet_trials_per_reset))
+        return DEFAULT_MAX_RATCHET_TRIALS_PER_RESET if self.max_ratchet_discards > 0 else 0
+
+    @property
+    def ratchet_enabled(self) -> bool:
+        """Return True if either consecutive-discard or per-reset trial ratchet limits are enabled."""
+        return self.max_ratchet_discards > 0 or self.effective_max_ratchet_trials_per_reset > 0
 
     @property
     def required_env_dict(self) -> dict[str, str]:
@@ -125,6 +151,9 @@ class HarnessConfig:
             "require_lease_for_heavy_commands": self.require_lease_for_heavy_commands,
             "isolate_worktree_ports": self.isolate_worktree_ports,
             "max_ratchet_discards": self.max_ratchet_discards,
+            "max_ratchet_trials_per_reset": self.effective_max_ratchet_trials_per_reset,
+            "min_ratchet_heavy_duration_seconds": self.min_ratchet_heavy_duration_seconds,
+            "max_consecutive_ratchet_infra": self.max_consecutive_ratchet_infra,
             "workspace_root": str(self.workspace_root) if self.workspace_root is not None else None,
             "sources": list(self.sources),
             "config_warnings": list(self.config_warnings),
@@ -170,8 +199,20 @@ def _apply_layer(
                 values[key] = int(val)
             else:
                 warnings.append(f"{source}: invalid value for '{key}'")
-        elif key in ("host_max_cores", "preflight_max_age_seconds", "max_ratchet_discards"):
+        elif key in (
+            "host_max_cores",
+            "preflight_max_age_seconds",
+            "max_ratchet_discards",
+            "max_consecutive_ratchet_infra",
+        ):
             if _is_int(val) and int(val) >= 0:
+                values[key] = int(val)
+            else:
+                warnings.append(f"{source}: invalid value for '{key}'")
+        elif key == "max_ratchet_trials_per_reset":
+            if val is None:
+                values[key] = None
+            elif _is_int(val) and int(val) >= 0:
                 values[key] = int(val)
             else:
                 warnings.append(f"{source}: invalid value for '{key}'")
@@ -181,6 +222,7 @@ def _apply_layer(
             "stop_floor_free_ram_gb",
             "max_worker_rss_mib",
             "max_group_rss_gib",
+            "min_ratchet_heavy_duration_seconds",
         ):
             if _is_number(val) and float(val) >= 0.0:
                 values[key] = float(val)
@@ -260,6 +302,9 @@ def _default_values() -> dict[str, Any]:
         "require_lease_for_heavy_commands": False,
         "isolate_worktree_ports": False,
         "max_ratchet_discards": 0,
+        "max_ratchet_trials_per_reset": None,
+        "min_ratchet_heavy_duration_seconds": DEFAULT_MIN_RATCHET_HEAVY_DURATION_SECONDS,
+        "max_consecutive_ratchet_infra": DEFAULT_MAX_CONSECUTIVE_RATCHET_INFRA,
     }
 
 
@@ -321,6 +366,9 @@ def load_harness_config_files(
         require_lease_for_heavy_commands=values["require_lease_for_heavy_commands"],
         isolate_worktree_ports=values["isolate_worktree_ports"],
         max_ratchet_discards=values["max_ratchet_discards"],
+        max_ratchet_trials_per_reset=values["max_ratchet_trials_per_reset"],
+        min_ratchet_heavy_duration_seconds=values["min_ratchet_heavy_duration_seconds"],
+        max_consecutive_ratchet_infra=values["max_consecutive_ratchet_infra"],
         workspace_root=workspace_root,
         sources=tuple(sources),
         config_warnings=tuple(warnings),

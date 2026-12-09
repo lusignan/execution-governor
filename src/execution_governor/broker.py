@@ -22,13 +22,24 @@ from typing import Any
 
 from execution_governor.config import (
     HarnessConfig,
+    discover_harness_config,
     effective_host_max_cores,
     effective_host_max_ram_gib,
 )
 from execution_governor.preflight import matches_heavy_command
+from execution_governor.schedule import (
+    check_ratchet_stall,
+    finalize_ratchet_heavy_run,
+    parse_iso_utc,
+    record_ratchet_heavy_run,
+)
 
 GIB = 1024**3
 MIB = 1024**2
+_PID_START_TIME_TOLERANCE_SEC = 2.0
+_DARWIN_PROC_PIDTBSDINFO = 3
+_DARWIN_SZOMB = 5
+_WIN_EPOCH_DELTA_100NS = 116_444_736_000_000_000
 
 _PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes", re.IGNORECASE)
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
@@ -66,6 +77,53 @@ _EXCLUDED_HOST_SUBSTRINGS: tuple[str, ...] = (
 _LIBPROC: Any = None
 
 
+class _DarwinProcBsdInfo(ctypes.Structure):
+    """macOS `struct proc_bsdinfo` layout from `<sys/proc_info.h>` (136 bytes)."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _get_libproc() -> Any:
+    global _LIBPROC
+    if _LIBPROC is None:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.proc_pid_rusage.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        _LIBPROC = lib
+    return _LIBPROC
+
+
 @dataclass
 class LeaseRecord:
     """Active host-level compute lease stored in `host_leases.json`."""
@@ -80,6 +138,7 @@ class LeaseRecord:
     covered_pgids: list[int]
     started_at_utc: str
     started_epoch: float
+    holder_start_epoch: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +152,7 @@ class LeaseRecord:
             "covered_pgids": list(self.covered_pgids),
             "started_at_utc": self.started_at_utc,
             "started_epoch": self.started_epoch,
+            "holder_start_epoch": self.holder_start_epoch,
         }
 
     @classmethod
@@ -100,6 +160,10 @@ class LeaseRecord:
         try:
             raw_pgids = data.get("covered_pgids", [])
             pgids = [int(g) for g in raw_pgids] if isinstance(raw_pgids, list) else []
+            raw_hse = data.get("holder_start_epoch")
+            holder_start_epoch: float | None = None
+            if isinstance(raw_hse, (int, float)) and not isinstance(raw_hse, bool) and float(raw_hse) > 0.0:
+                holder_start_epoch = float(raw_hse)
             return cls(
                 lease_id=str(data["lease_id"]),
                 name=str(data.get("name") or "unnamed"),
@@ -111,9 +175,31 @@ class LeaseRecord:
                 covered_pgids=pgids,
                 started_at_utc=str(data.get("started_at_utc") or ""),
                 started_epoch=float(data.get("started_epoch", 0.0)),
+                holder_start_epoch=holder_start_epoch,
             )
         except (KeyError, TypeError, ValueError):
             return None
+
+
+@dataclass(frozen=True)
+class CgroupMemoryCap:
+    """Optional Linux delegated cgroup v2 `memory.max` handle for a governed process."""
+
+    cgroup_dir: Path
+    limit_bytes: int
+
+    def attach_pid(self, pid: int) -> bool:
+        """Move `pid` into this sub-cgroup's `cgroup.procs`; returns True on success."""
+        try:
+            (self.cgroup_dir / "cgroup.procs").write_text(f"{int(pid)}\n", encoding="utf-8")
+            return True
+        except OSError:
+            return False
+
+    def cleanup(self) -> None:
+        """Best-effort remove the temporary sub-cgroup directory after process exit."""
+        with contextlib.suppress(OSError):
+            self.cgroup_dir.rmdir()
 
 
 def resolve_lease_dir() -> Path:
@@ -177,8 +263,149 @@ def exclusive_file_lock(lock_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _parse_macos_lstart(raw: str) -> float | None:
+    """Parse `LC_ALL=C ps -o lstart=` output into UTC epoch seconds."""
+    cleaned = " ".join((raw or "").split())
+    if not cleaned:
+        return None
+    try:
+        return dt.datetime.strptime(cleaned, "%a %b %d %H:%M:%S %Y").timestamp()
+    except ValueError:
+        return None
+
+
+def _parse_linux_proc_start_epoch(
+    stat_text: str,
+    proc_stat_text: str,
+    clk_tck: float,
+) -> float | None:
+    """Parse Linux `/proc/<pid>/stat` field 22 + `/proc/stat` `btime` into UTC epoch seconds."""
+    if clk_tck <= 0.0:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    if fields[0].startswith("Z"):
+        return None
+    try:
+        start_ticks = int(fields[19])
+    except ValueError:
+        return None
+    if start_ticks < 0:
+        return None
+
+    btime: int | None = None
+    for line in proc_stat_text.splitlines():
+        if line.startswith("btime "):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                btime = int(parts[1])
+            break
+    if btime is None:
+        return None
+    return float(btime) + (float(start_ticks) / float(clk_tck))
+
+
+def process_start_epoch(pid: int) -> float | None:
+    """Return live OS process start timestamp (UTC epoch seconds), or None if unavailable/dead."""
+    if pid <= 0:
+        return None
+
+    if sys.platform == "darwin":
+        try:
+            lib = _get_libproc()
+            bsd = _DarwinProcBsdInfo()
+            ret = lib.proc_pidinfo(
+                int(pid),
+                _DARWIN_PROC_PIDTBSDINFO,
+                0,
+                ctypes.byref(bsd),
+                ctypes.sizeof(bsd),
+            )
+            if ret == ctypes.sizeof(bsd):
+                if int(bsd.pbi_status) == _DARWIN_SZOMB:
+                    return None
+                if int(bsd.pbi_start_tvsec) > 0:
+                    return float(bsd.pbi_start_tvsec) + (float(bsd.pbi_start_tvusec) / 1_000_000.0)
+            else:
+                err = ctypes.get_errno()
+                if err in (errno.ESRCH, errno.EPERM, errno.EACCES):
+                    return None
+        except (OSError, AttributeError):
+            pass
+
+        try:
+            env = dict(os.environ)
+            env["LC_ALL"] = "C"
+            proc = subprocess.run(
+                ["ps", "-o", "stat=,lstart=", "-p", str(int(pid))],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=2.0,
+            )
+            line = proc.stdout.strip()
+            if proc.returncode == 0 and line:
+                parts = line.split(None, 1)
+                if len(parts) == 2 and not parts[0].startswith("Z"):
+                    return _parse_macos_lstart(parts[1])
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="ignore")
+            proc_stat_text = Path("/proc/stat").read_text(encoding="utf-8", errors="ignore")
+            clk_tck = float(os.sysconf("SC_CLK_TCK"))
+            return _parse_linux_proc_start_epoch(stat_text, proc_stat_text, clk_tck)
+        except (OSError, ValueError):
+            return None
+
+    if sys.platform == "win32":
+        try:
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            windll: Any = getattr(ctypes, "windll", None)
+            if windll is None:
+                return None
+            handle = windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return None
+            try:
+                ft_create = _FileTime()
+                ft_exit = _FileTime()
+                ft_kernel = _FileTime()
+                ft_user = _FileTime()
+                ok = windll.kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(ft_create),
+                    ctypes.byref(ft_exit),
+                    ctypes.byref(ft_kernel),
+                    ctypes.byref(ft_user),
+                )
+                if not ok:
+                    return None
+                ticks_100ns = (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+                if ticks_100ns <= _WIN_EPOCH_DELTA_100NS:
+                    return None
+                return float(ticks_100ns - _WIN_EPOCH_DELTA_100NS) / 10_000_000.0
+            finally:
+                windll.kernel32.CloseHandle(handle)
+        except (OSError, AttributeError):
+            return None
+
+    return None
+
+
 def pid_is_alive(pid: int) -> bool:
-    """Return True if `pid` corresponds to a live process on the local host."""
+    """Return True if `pid` corresponds to a live signallable process owned by this user."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
@@ -201,11 +428,129 @@ def pid_is_alive(pid: int) -> bool:
         os.kill(pid, 0)
         return True
     except PermissionError:
-        return True
+        return False
     except ProcessLookupError:
         return False
     except OSError as exc:
-        return exc.errno != errno.ESRCH
+        return exc.errno not in (errno.ESRCH, errno.EPERM)
+
+
+def lease_is_alive(
+    rec: LeaseRecord,
+    *,
+    is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
+    tolerance_seconds: float = _PID_START_TIME_TOLERANCE_SEC,
+) -> bool:
+    """Verify both PID liveness and OS process start time so recycled PIDs are reaped."""
+    if not is_alive_fn(rec.holder_pid):
+        return False
+    live_start = start_epoch_fn(rec.holder_pid)
+    if rec.holder_start_epoch is not None and rec.holder_start_epoch > 0.0:
+        if live_start is None:
+            return not (is_alive_fn is pid_is_alive or start_epoch_fn is not process_start_epoch)
+        return abs(live_start - rec.holder_start_epoch) <= tolerance_seconds
+    if rec.started_epoch > 0.0 and live_start is not None:
+        return live_start <= rec.started_epoch + tolerance_seconds
+    return True
+
+
+def _parse_cgroup_v2_relpath(proc_self_cgroup_text: str) -> str | None:
+    """Extract unified cgroup v2 hierarchy relative path from `/proc/self/cgroup` content."""
+    for raw_line in proc_self_cgroup_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            return rel if rel else "/"
+    return None
+
+
+def resolve_writable_cgroup_v2_dir(
+    *,
+    cgroup_root: Path | None = None,
+    platform_override: str = "",
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    sys_cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Path | None:
+    """Return a writable delegated Linux cgroup v2 parent directory with memory support, else None."""
+    plat = (platform_override or sys.platform).strip().lower()
+    if not plat.startswith("linux"):
+        return None
+
+    cand: Path | None = cgroup_root
+    if cand is None:
+        env_root = os.environ.get("EXECUTION_GOVERNOR_CGROUP_ROOT", "").strip()
+        if env_root:
+            cand = Path(env_root).expanduser()
+        else:
+            try:
+                rel = _parse_cgroup_v2_relpath(proc_cgroup_path.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                return None
+            if rel is None:
+                return None
+            rel_clean = rel.lstrip("/")
+            cand = sys_cgroup_root / rel_clean if rel_clean else sys_cgroup_root
+
+    if not cand.is_dir() or not os.access(cand, os.W_OK | os.X_OK):
+        return None
+    controllers_file = cand / "cgroup.controllers"
+    if controllers_file.is_file():
+        try:
+            controllers = set(controllers_file.read_text(encoding="utf-8", errors="ignore").split())
+        except OSError:
+            return None
+        if "memory" not in controllers:
+            return None
+    elif not (cand / "cgroup.procs").exists():
+        return None
+    return cand
+
+
+def create_cgroup_memory_cap(
+    lease_id: str,
+    limit_gib: float,
+    *,
+    cgroup_root: Path | None = None,
+    platform_override: str = "",
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    sys_cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> CgroupMemoryCap | None:
+    """Create a temporary Linux cgroup v2 child with `memory.max`, falling back to None seamlessly."""
+    if limit_gib <= 0.0:
+        return None
+    parent = resolve_writable_cgroup_v2_dir(
+        cgroup_root=cgroup_root,
+        platform_override=platform_override,
+        proc_cgroup_path=proc_cgroup_path,
+        sys_cgroup_root=sys_cgroup_root,
+    )
+    if parent is None:
+        return None
+
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", lease_id).strip("_")[:64] or "lease"
+    sub_dir = parent / f"eg_{safe_id}"
+    created_dir = not sub_dir.exists()
+    try:
+        sub_dir.mkdir(exist_ok=True)
+        mem_max = sub_dir / "memory.max"
+        procs_file = sub_dir / "cgroup.procs"
+        if not mem_max.is_file() and (parent / "cgroup.subtree_control").is_file():
+            with contextlib.suppress(OSError):
+                (parent / "cgroup.subtree_control").write_text("+memory\n", encoding="utf-8")
+        if not (mem_max.is_file() and procs_file.is_file()):
+            if created_dir:
+                with contextlib.suppress(OSError):
+                    sub_dir.rmdir()
+            return None
+        limit_bytes = max(MIB, int(limit_gib * GIB))
+        mem_max.write_text(f"{limit_bytes}\n", encoding="utf-8")
+        return CgroupMemoryCap(cgroup_dir=sub_dir, limit_bytes=limit_bytes)
+    except OSError:
+        if created_dir:
+            with contextlib.suppress(OSError):
+                sub_dir.rmdir()
+        return None
 
 
 def live_free_ram_gb() -> float:
@@ -321,6 +666,7 @@ def _read_leases_unlocked(
     store_path: Path,
     *,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
 ) -> tuple[list[LeaseRecord], bool]:
     if not store_path.is_file():
         return [], False
@@ -339,7 +685,11 @@ def _read_leases_unlocked(
             reaped = True
             continue
         rec = LeaseRecord.from_dict(item)
-        if rec is None or not is_alive_fn(rec.holder_pid):
+        if rec is None or not lease_is_alive(
+            rec,
+            is_alive_fn=is_alive_fn,
+            start_epoch_fn=start_epoch_fn,
+        ):
             reaped = True
             continue
         alive.append(rec)
@@ -388,18 +738,55 @@ def load_active_leases(
     *,
     reap: bool = True,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
 ) -> list[LeaseRecord]:
-    """Read live leases from `host_leases.json`, optionally reaping dead-PID entries."""
+    """Read live leases from `host_leases.json`, optionally reaping dead or recycled-PID entries."""
     eff_dir = resolve_lease_dir() if lease_dir is None else lease_dir
     store_path = eff_dir / "host_leases.json"
     lock_path = eff_dir / "host_leases.lock"
     if not store_path.is_file():
         return []
     with exclusive_file_lock(lock_path):
-        leases, reaped = _read_leases_unlocked(store_path, is_alive_fn=is_alive_fn)
+        leases, reaped = _read_leases_unlocked(
+            store_path,
+            is_alive_fn=is_alive_fn,
+            start_epoch_fn=start_epoch_fn,
+        )
         if reap and reaped:
             _write_leases_unlocked(store_path, leases)
         return leases
+
+
+def reserve_status_summary(
+    lease_dir: Path | None = None,
+    *,
+    cfg: HarnessConfig | None = None,
+    cwd: str | Path | None = None,
+    reap: bool = True,
+    is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
+) -> dict[str, Any]:
+    """Build host lease status summary honoring discovered `.agents/harness.json` budgets."""
+    eff_dir = resolve_lease_dir() if lease_dir is None else lease_dir
+    leases = load_active_leases(
+        lease_dir=eff_dir,
+        reap=reap,
+        is_alive_fn=is_alive_fn,
+        start_epoch_fn=start_epoch_fn,
+    )
+    if cfg is not None:
+        eff_cfg = cfg
+    else:
+        search_cwd = str(Path(cwd).expanduser().resolve()) if cwd is not None else str(Path.cwd().resolve())
+        eff_cfg = discover_harness_config(cwd=search_cwd) or HarnessConfig()
+    return {
+        "lease_dir": str(eff_dir),
+        "host_core_budget": effective_host_max_cores(eff_cfg),
+        "host_ram_budget_gib": effective_host_max_ram_gib(eff_cfg),
+        "used_cores": sum(item.cores for item in leases),
+        "used_ram_gib": round(sum(item.limit_gib for item in leases), 3),
+        "active_leases": [item.to_dict() for item in leases],
+    }
 
 
 def update_lease_covered_pgids(
@@ -486,6 +873,7 @@ def acquire_host_lease(
     lease_dir: Path | None = None,
     read_free_fn: Callable[[], float] = live_free_ram_gb,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
     log: Callable[[str], None] | None = None,
 ) -> Iterator[LeaseRecord]:
     """Acquire a host-singleton CPU/RAM lease, releasing `host_leases.lock` before any sleep."""
@@ -502,7 +890,11 @@ def acquire_host_lease(
     while acquired is None:
         block_reason = ""
         with exclusive_file_lock(lock_path):
-            leases, reaped = _read_leases_unlocked(store_path, is_alive_fn=is_alive_fn)
+            leases, reaped = _read_leases_unlocked(
+                store_path,
+                is_alive_fn=is_alive_fn,
+                start_epoch_fn=start_epoch_fn,
+            )
             used_cores = sum(item.cores for item in leases)
             used_ram = sum(item.limit_gib for item in leases)
             cur_free = read_free_fn() if reads > 0 else float("inf")
@@ -525,17 +917,20 @@ def acquire_host_lease(
                     _write_leases_unlocked(store_path, leases)
             else:
                 now_dt = dt.datetime.now(dt.timezone.utc)
+                holder_pid = os.getpid()
+                holder_start = start_epoch_fn(holder_pid)
                 rec = LeaseRecord(
-                    lease_id=f"{os.getpid()}-{uuid.uuid4().hex[:10]}",
+                    lease_id=f"{holder_pid}-{uuid.uuid4().hex[:10]}",
                     name=name,
                     repo_root=str(repo_root.resolve()),
-                    holder_pid=os.getpid(),
+                    holder_pid=holder_pid,
                     cores=int(cores),
                     limit_gib=float(limit_gib),
                     member_limit_mib=float(member_limit_mib),
                     covered_pgids=sorted({int(g) for g in covered_pgids if int(g) > 0}),
                     started_at_utc=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     started_epoch=round(now_dt.timestamp(), 3),
+                    holder_start_epoch=round(holder_start, 3) if holder_start is not None else None,
                 )
                 leases.append(rec)
                 _write_leases_unlocked(store_path, leases)
@@ -566,7 +961,11 @@ def acquire_host_lease(
         yield acquired
     finally:
         with exclusive_file_lock(lock_path):
-            leases, _ = _read_leases_unlocked(store_path, is_alive_fn=is_alive_fn)
+            leases, _ = _read_leases_unlocked(
+                store_path,
+                is_alive_fn=is_alive_fn,
+                start_epoch_fn=start_epoch_fn,
+            )
             remaining = [item for item in leases if item.lease_id != acquired.lease_id]
             _write_leases_unlocked(store_path, remaining)
             _clear_compat_lock_file(repo_root, os.getpid())
@@ -578,15 +977,10 @@ def process_footprint_bytes(pid: int) -> tuple[int, int] | None:
         return None
 
     if sys.platform == "darwin":
-        global _LIBPROC
         try:
-            if _LIBPROC is None:
-                lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-                lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-                lib.proc_pid_rusage.restype = ctypes.c_int
-                _LIBPROC = lib
+            lib = _get_libproc()
             info = (ctypes.c_uint64 * 37)()
-            if _LIBPROC.proc_pid_rusage(int(pid), 4, ctypes.byref(info)) == 0:
+            if lib.proc_pid_rusage(int(pid), 4, ctypes.byref(info)) == 0:
                 cur_b = int(info[9])
                 peak_b = max(cur_b, int(info[30]))
                 return cur_b, peak_b
@@ -860,6 +1254,7 @@ def reserve_run(
     poll_seconds: float | None = None,
     watchdog_poll_seconds: float = 0.2,
     reads: int = 4,
+    allow_ratchet: bool = False,
     lease_dir: Path | None = None,
     read_free_fn: Callable[[], float] = live_free_ram_gb,
     footprint_fn: Callable[[int], tuple[int, int] | None] = process_footprint_bytes,
@@ -868,6 +1263,25 @@ def reserve_run(
 ) -> int:
     """Acquire a host lease, run `cmd` in its own process group under the RSS watchdog, and return exit code."""
     eff_cfg = cfg or HarnessConfig(workspace_root=root)
+    cmd_str = shlex.join(cmd)
+    allow_env = os.environ.get("EXECUTION_GOVERNOR_ALLOW_RATCHET", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if eff_cfg.ratchet_enabled:
+        stall_reason = check_ratchet_stall(
+            cmd_str,
+            root,
+            eff_cfg,
+            last_input="[allow-ratchet]" if (allow_ratchet or allow_env) else "",
+            force_heavy=True,
+        )
+        if stall_reason is not None:
+            if log is not None:
+                log(stall_reason)
+            return 5
+
     req_cores = eff_cfg.authorized_cores if cores is None else int(cores)
     req_limit_gib = eff_cfg.max_group_rss_gib if limit_gib is None else float(limit_gib)
     req_member_mib = eff_cfg.max_worker_rss_mib if member_limit_mib is None else float(member_limit_mib)
@@ -896,26 +1310,49 @@ def reserve_run(
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             else:
                 popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(list(cmd), **popen_kwargs)
-            update_lease_covered_pgids(
-                lease.lease_id,
-                [proc.pid],
-                lease_dir=lease_dir,
-                repo_root=root,
-            )
-            report = guard_process_groups(
-                [proc.pid],
-                max_group_rss_gib=req_limit_gib,
-                max_worker_rss_mib=req_member_mib,
-                stop_floor_free_ram_gb=eff_cfg.stop_floor_free_ram_gb,
-                watchdog_poll_seconds=watchdog_poll_seconds,
-                procs_fn=procs_fn,
-                footprint_fn=footprint_fn,
-                read_free_fn=read_free_fn,
-                log=log,
-                child_proc=proc,
-            )
-            rc = proc.wait()
+
+            cgroup_cap = create_cgroup_memory_cap(lease.lease_id, req_limit_gib)
+            try:
+                run_start_mono = time.monotonic()
+                proc = subprocess.Popen(list(cmd), **popen_kwargs)
+                if cgroup_cap is not None:
+                    cgroup_cap.attach_pid(proc.pid)
+                if eff_cfg.ratchet_enabled:
+                    record_ratchet_heavy_run(root, cmd_str, name=name)
+                update_lease_covered_pgids(
+                    lease.lease_id,
+                    [proc.pid],
+                    lease_dir=lease_dir,
+                    repo_root=root,
+                )
+                report = guard_process_groups(
+                    [proc.pid],
+                    max_group_rss_gib=req_limit_gib,
+                    max_worker_rss_mib=req_member_mib,
+                    stop_floor_free_ram_gb=eff_cfg.stop_floor_free_ram_gb,
+                    watchdog_poll_seconds=watchdog_poll_seconds,
+                    procs_fn=procs_fn,
+                    footprint_fn=footprint_fn,
+                    read_free_fn=read_free_fn,
+                    log=log,
+                    child_proc=proc,
+                )
+                rc = proc.wait()
+                elapsed_s = max(0.0, time.monotonic() - run_start_mono)
+                if eff_cfg.ratchet_enabled:
+                    finalize_ratchet_heavy_run(
+                        root,
+                        elapsed_seconds=elapsed_s,
+                        exit_code=int(rc),
+                        stopped=bool(report["stopped"] or report["failed"]),
+                        min_duration_seconds=eff_cfg.min_ratchet_heavy_duration_seconds,
+                        cmd=cmd_str,
+                        name=name,
+                    )
+            finally:
+                if cgroup_cap is not None:
+                    cgroup_cap.cleanup()
+
             if report["stopped"] or report["failed"]:
                 return 3
             return int(rc)
@@ -977,7 +1414,11 @@ def reserve_adopt(
         )
 
 
-def _read_compat_lock_coverage(root: Path, is_alive_fn: Callable[[int], bool]) -> tuple[int | None, set[int]]:
+def _read_compat_lock_coverage(
+    root: Path,
+    is_alive_fn: Callable[[int], bool],
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
+) -> tuple[int | None, set[int]]:
     lock_file = root / ".heavy_reservation.lock"
     if not lock_file.is_file():
         return None, set()
@@ -989,12 +1430,25 @@ def _read_compat_lock_coverage(root: Path, is_alive_fn: Callable[[int], bool]) -
         return None, set()
     words = lines[0].split()
     holder_pid: int | None = None
+    since_epoch: float | None = None
+    if "since" in words:
+        s_idx = words.index("since") + 1
+        if s_idx < len(words):
+            parsed_since = parse_iso_utc(words[s_idx])
+            if parsed_since is not None:
+                since_epoch = parsed_since.timestamp()
     if "pid" in words:
         idx = words.index("pid") + 1
         if idx < len(words) and words[idx].isdigit():
             cand = int(words[idx])
             if is_alive_fn(cand):
-                holder_pid = cand
+                live_start = start_epoch_fn(cand)
+                if (
+                    since_epoch is None
+                    or live_start is None
+                    or live_start <= since_epoch + _PID_START_TIME_TOLERANCE_SEC
+                ):
+                    holder_pid = cand
     if holder_pid is None:
         return None, set()
     pgids = {
@@ -1081,6 +1535,7 @@ def check_uncovered_heavy_processes(
     procs: Sequence[tuple[int, int, int, str]] | None = None,
     footprint_fn: Callable[[int], tuple[int, int] | None] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_epoch_fn: Callable[[int], float | None] = process_start_epoch,
 ) -> str | None:
     """Identify uncovered compute process groups exceeding group or per-worker RSS ceilings."""
     proc_list = list_processes() if procs is None else list(procs)
@@ -1088,14 +1543,19 @@ def check_uncovered_heavy_processes(
         return None
     fp_fn = process_footprint_bytes if footprint_fn is None else footprint_fn
 
-    active_leases = load_active_leases(lease_dir=lease_dir, reap=True, is_alive_fn=is_alive_fn)
+    active_leases = load_active_leases(
+        lease_dir=lease_dir,
+        reap=True,
+        is_alive_fn=is_alive_fn,
+        start_epoch_fn=start_epoch_fn,
+    )
     covered_pgids: set[int] = set()
     holder_pids: set[int] = set()
     for rec in active_leases:
         holder_pids.add(rec.holder_pid)
         covered_pgids.update(rec.covered_pgids)
 
-    compat_pid, compat_pgids = _read_compat_lock_coverage(root, is_alive_fn)
+    compat_pid, compat_pgids = _read_compat_lock_coverage(root, is_alive_fn, start_epoch_fn)
     if compat_pid is not None:
         holder_pids.add(compat_pid)
         covered_pgids.update(compat_pgids)

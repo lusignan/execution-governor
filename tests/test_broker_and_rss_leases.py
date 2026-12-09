@@ -6,8 +6,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.helpers import make_governed_repo
 
@@ -16,13 +18,22 @@ from execution_governor.adapters import decide, explain_decision
 from execution_governor.broker import (
     GIB,
     MIB,
+    LeaseRecord,
+    _parse_cgroup_v2_relpath,
+    _parse_linux_proc_start_epoch,
+    _parse_macos_lstart,
     acquire_host_lease,
+    create_cgroup_memory_cap,
     descendant_pids,
+    lease_is_alive,
     load_active_leases,
+    pid_is_alive,
     process_footprint_bytes,
+    process_start_epoch,
     reserve_adopt,
     reserve_run,
     resolve_lease_dir,
+    resolve_writable_cgroup_v2_dir,
 )
 from execution_governor.config import HarnessConfig
 
@@ -463,6 +474,188 @@ class TestBrokerAndRssLeases(unittest.TestCase):
                 footprint_fn=huge_ide_fp,
             )
             self.assertEqual(d_self.action, "allow")
+
+    def test_pid_start_time_validation_reaps_recycled_and_permission_denied_leases(self) -> None:
+        # Live host process start time resolves for current process.
+        self_start = process_start_epoch(os.getpid())
+        self.assertIsNotNone(self_start)
+        assert self_start is not None
+        self.assertGreater(self_start, 1_500_000_000.0)
+        self.assertLessEqual(self_start, time.time() + 5.0)
+
+        # Linux /proc/<pid>/stat field 22 + /proc/stat btime parser (handles spaces & parens in comm).
+        # Fields after ')': 3=state(S), 4..21 (18 fields), 22=starttime(2500 ticks).
+        stat_sample = "4321 (python (worker) 1) S " + " ".join(["0"] * 18) + " 2500 0 0\n"
+        proc_stat_sample = "cpu  1 2 3\nbtime 1700000000\nprocesses 100\n"
+        parsed_linux = _parse_linux_proc_start_epoch(stat_sample, proc_stat_sample, 100.0)
+        self.assertEqual(parsed_linux, 1700000025.0)
+        zombie_sample = "4321 (worker) Z " + " ".join(["0"] * 18) + " 2500 0 0\n"
+        self.assertIsNone(_parse_linux_proc_start_epoch(zombie_sample, proc_stat_sample, 100.0))
+
+        # macOS `ps -o lstart=` parser handles single- and double-space day fields.
+        parsed_mac = _parse_macos_lstart("Tue Dec  8 07:56:42 2026")
+        self.assertIsNotNone(parsed_mac)
+        self.assertIsNone(_parse_macos_lstart("not-a-timestamp"))
+
+        # POSIX PermissionError on os.kill(pid, 0) must NOT be treated as a live own-user lease holder.
+        if sys.platform != "win32":
+            with mock.patch("os.kill", side_effect=PermissionError("Operation not permitted")):
+                self.assertFalse(pid_is_alive(12345))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = tmp_dir / "repo"
+            repo.mkdir()
+            lease_dir = tmp_dir / "leases"
+            lease_dir.mkdir()
+
+            # Acquire a real lease and confirm `holder_start_epoch` is persisted.
+            with acquire_host_lease(
+                "live-job",
+                repo_root=repo,
+                cores=2,
+                limit_gib=2.0,
+                member_limit_mib=512.0,
+                host_core_budget=4,
+                host_ram_budget=8.0,
+                reads=1,
+                lease_dir=lease_dir,
+                read_free_fn=lambda: 12.0,
+            ) as rec:
+                self.assertIsNotNone(rec.holder_start_epoch)
+                persisted = json.loads((lease_dir / "host_leases.json").read_text(encoding="utf-8"))
+                self.assertIsNotNone(persisted["leases"][0]["holder_start_epoch"])
+                self.assertTrue(lease_is_alive(rec))
+
+            # Seed two stale recycled-PID leases using our own live PID:
+            # (a) explicit holder_start_epoch from an earlier process incarnation,
+            # (b) legacy lease without holder_start_epoch whose started_epoch predates current process.
+            recycled_store = {
+                "version": 1,
+                "leases": [
+                    {
+                        "lease_id": "recycled-exact",
+                        "name": "stale-exact",
+                        "repo_root": str(repo),
+                        "holder_pid": os.getpid(),
+                        "cores": 4,
+                        "limit_gib": 8.0,
+                        "member_limit_mib": 1024.0,
+                        "covered_pgids": [os.getpid()],
+                        "started_at_utc": "2026-01-01T00:00:00Z",
+                        "started_epoch": self_start - 100.0,
+                        "holder_start_epoch": self_start - 120.0,
+                    },
+                    {
+                        "lease_id": "recycled-legacy",
+                        "name": "stale-legacy",
+                        "repo_root": str(repo),
+                        "holder_pid": os.getpid(),
+                        "cores": 4,
+                        "limit_gib": 8.0,
+                        "member_limit_mib": 1024.0,
+                        "covered_pgids": [os.getpid()],
+                        "started_at_utc": "2025-01-01T00:00:00Z",
+                        "started_epoch": self_start - 3600.0,
+                    },
+                ],
+            }
+            (lease_dir / "host_leases.json").write_text(json.dumps(recycled_store), encoding="utf-8")
+
+            # Both recycled-PID leases are automatically reaped even though `os.getpid()` is live.
+            active_after = load_active_leases(lease_dir=lease_dir, reap=True)
+            self.assertEqual(active_after, [])
+            on_disk = json.loads((lease_dir / "host_leases.json").read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["leases"], [])
+
+            # Matching holder_start_epoch within tolerance remains alive.
+            good_rec = LeaseRecord(
+                lease_id="good-1",
+                name="good",
+                repo_root=str(repo),
+                holder_pid=os.getpid(),
+                cores=1,
+                limit_gib=1.0,
+                member_limit_mib=256.0,
+                covered_pgids=[],
+                started_at_utc="2026-12-08T00:00:00Z",
+                started_epoch=self_start + 5.0,
+                holder_start_epoch=self_start + 0.4,
+            )
+            self.assertTrue(lease_is_alive(good_rec))
+
+    def test_linux_cgroup_v2_memory_max_and_fallback(self) -> None:
+        # Parse unified cgroup v2 relative path from `/proc/self/cgroup` text.
+        self.assertEqual(
+            _parse_cgroup_v2_relpath("1:name=systemd:/foo\n0::/user.slice/user-1000.slice/s1.scope\n"),
+            "/user.slice/user-1000.slice/s1.scope",
+        )
+        self.assertIsNone(_parse_cgroup_v2_relpath("2:memory:/legacy\n"))
+
+        # Seamless fallback to None on macOS and Windows.
+        self.assertIsNone(create_cgroup_memory_cap("lease-mac", 2.0, platform_override="darwin"))
+        self.assertIsNone(create_cgroup_memory_cap("lease-win", 2.0, platform_override="win32"))
+        self.assertIsNone(create_cgroup_memory_cap("lease-zero", 0.0, platform_override="linux"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sys_cg = tmp_dir / "sys_cgroup"
+            delegated = sys_cg / "user.slice" / "delegated.scope"
+            delegated.mkdir(parents=True)
+            proc_cg = tmp_dir / "proc_self_cgroup"
+            proc_cg.write_text("0::/user.slice/delegated.scope\n", encoding="utf-8")
+
+            # Missing `memory` controller in `cgroup.controllers` -> falls back cleanly to None.
+            (delegated / "cgroup.controllers").write_text("cpu pids\n", encoding="utf-8")
+            self.assertIsNone(
+                resolve_writable_cgroup_v2_dir(
+                    platform_override="linux",
+                    proc_cgroup_path=proc_cg,
+                    sys_cgroup_root=sys_cg,
+                )
+            )
+
+            # With `memory` controller delegated, resolves parent and falls back if sub-cgroup lacks files.
+            (delegated / "cgroup.controllers").write_text("cpu memory pids\n", encoding="utf-8")
+            (delegated / "cgroup.procs").write_text("", encoding="utf-8")
+            resolved = resolve_writable_cgroup_v2_dir(
+                platform_override="linux",
+                proc_cgroup_path=proc_cg,
+                sys_cgroup_root=sys_cg,
+            )
+            self.assertEqual(resolved, delegated)
+            self.assertIsNone(
+                create_cgroup_memory_cap(
+                    "unpopulated-1",
+                    2.0,
+                    platform_override="linux",
+                    proc_cgroup_path=proc_cg,
+                    sys_cgroup_root=sys_cg,
+                )
+            )
+            self.assertFalse((delegated / "eg_unpopulated-1").exists())
+
+            # Simulated kernel-populated sub-cgroup writes exact `memory.max` bytes and attaches PID.
+            sub_dir = delegated / "eg_lease-42"
+            sub_dir.mkdir()
+            (sub_dir / "memory.max").write_text("max\n", encoding="utf-8")
+            (sub_dir / "cgroup.procs").write_text("", encoding="utf-8")
+
+            cap = create_cgroup_memory_cap(
+                "lease-42",
+                2.5,
+                platform_override="linux",
+                proc_cgroup_path=proc_cg,
+                sys_cgroup_root=sys_cg,
+            )
+            self.assertIsNotNone(cap)
+            assert cap is not None
+            expected_bytes = int(2.5 * GIB)
+            self.assertEqual(cap.limit_bytes, expected_bytes)
+            self.assertEqual((sub_dir / "memory.max").read_text(encoding="utf-8").strip(), str(expected_bytes))
+            self.assertTrue(cap.attach_pid(7777))
+            self.assertEqual((sub_dir / "cgroup.procs").read_text(encoding="utf-8").strip(), "7777")
+            cap.cleanup()
 
 
 if __name__ == "__main__":

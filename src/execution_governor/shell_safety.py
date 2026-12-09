@@ -77,6 +77,35 @@ _PY_TERMINAL_OPT_TOKENS: frozenset[str] = frozenset(
 _COMPOUND_KEYWORDS: frozenset[str] = frozenset(
     {"do", "then", "else", "elif", "time", "command", "builtin", "!", "exec"}
 )
+_RATCHET_ENV_VAR = "EXECUTION_GOVERNOR_ALLOW_RATCHET"
+_FALSY_RATCHET_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
+_SHELL_DECLARATION_BUILTINS: frozenset[str] = frozenset(
+    {"export", "declare", "typeset", "local", "readonly"}
+)
+_SUBSHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash"})
+_ENV_VAL_FLAGS: frozenset[str] = frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"})
+_TIMEOUT_VAL_FLAGS: frozenset[str] = frozenset({"-k", "--kill-after", "-s", "--signal"})
+_UVX_VAL_FLAGS: frozenset[str] = frozenset(
+    {"--from", "--python", "--with", "--with-editable", "--with-requirements", "--index-url"}
+)
+_UVX_VAL_PREFIXES: tuple[str, ...] = (
+    "--from=",
+    "--python=",
+    "--with=",
+    "--with-editable=",
+    "--with-requirements=",
+    "--index-url=",
+)
+_RATCHET_ENV_DENY_REASON = (
+    "Execution Governor [ratchet.self_override_denied]: Agent shell command attempts to set "
+    "`EXECUTION_GOVERNOR_ALLOW_RATCHET` without explicit human `[allow-ratchet]` authorization "
+    "in the current turn prompt. Pause for human review or request `[allow-ratchet]` in the user turn."
+)
+_RATCHET_FLAG_DENY_REASON = (
+    "Execution Governor [ratchet.self_override_denied]: Agent shell command passes `--allow-ratchet` "
+    "to `execution-governor reserve run` without explicit human `[allow-ratchet]` authorization "
+    "in the current turn prompt. Pause for human review or request `[allow-ratchet]` in the user turn."
+)
 _SCRATCH_MARKERS: tuple[str, ...] = (".tmp", "_scratch", "_smoke", "_to_delete_", "preview")
 _FINALLY_LINE_RE = re.compile(r"^([ \t]*)finally\s*:\s*(?:#.*)?$")
 _RMTREE_CALL_RE = re.compile(r"\b(?:shutil\.)?rmtree\s*\(")
@@ -953,6 +982,407 @@ def _segment_uses_lease_wrapper(segment: str) -> bool:
         if _unwrap_reserve_run(cur) is not None:
             return True
     return False
+
+
+def _is_truthy_ratchet_env_value(raw_val: str) -> bool:
+    cleaned = raw_val.strip().strip("\"'").strip().lower()
+    return cleaned not in _FALSY_RATCHET_ENV_VALUES
+
+
+def _is_ratchet_env_assignment(tok: str) -> bool:
+    if "=" not in tok:
+        return False
+    key, val = tok.split("=", 1)
+    if key.rstrip("+") != _RATCHET_ENV_VAR:
+        return False
+    return _is_truthy_ratchet_env_value(val)
+
+
+def _extract_reserve_run_args(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+    if not tokens:
+        return None
+    clean = [t.strip("\"'") for t in tokens]
+    sep_idx = clean.index("--") if "--" in clean else len(clean)
+    head = clean[:sep_idx]
+    tail = tokens[sep_idx + 1 :] if sep_idx < len(tokens) else []
+    if not head:
+        return None
+
+    base0 = Path(head[0].replace("\\", "/")).name.lower()
+    base0_norm = base0[:-4] if base0.endswith(".exe") else base0
+    if base0_norm in ("execution-governor", "execution_governor", "governor_hook.py"):
+        if len(head) >= 3 and head[1] == "reserve" and head[2] == "run":
+            return head[3:], tail
+        return None
+    if base0_norm == "heavy_reservation.py":
+        if len(head) >= 2 and head[1] == "run":
+            return head[2:], tail
+        return None
+    if _is_python_bin(head[0]):
+        i = 1
+        while i < len(head):
+            tok = head[i]
+            if tok in ("-W", "-X"):
+                i += 2
+                continue
+            if tok.startswith(("-W", "-X")) and len(tok) > 2:
+                i += 1
+                continue
+            if tok in _PY_STARTUP_FLAGS:
+                i += 1
+                continue
+            if tok == "-m" and i + 1 < len(head):
+                mod = head[i + 1].lower()
+                rem = head[i + 2 :]
+                if (
+                    mod in ("execution_governor", "execution_governor.cli")
+                    and len(rem) >= 2
+                    and rem[0] == "reserve"
+                    and rem[1] == "run"
+                ):
+                    return rem[2:], tail
+                return None
+            script_name = Path(tok.replace("\\", "/")).name.lower()
+            rem = head[i + 1 :]
+            if script_name == "governor_hook.py" and len(rem) >= 2 and rem[0] == "reserve" and rem[1] == "run":
+                return rem[2:], tail
+            if script_name == "heavy_reservation.py" and len(rem) >= 1 and rem[0] == "run":
+                return rem[1:], tail
+            return None
+    return None
+
+
+def _extract_record_ratchet_args(tokens: list[str]) -> list[str] | None:
+    if not tokens:
+        return None
+    clean = [t.strip("\"'") for t in tokens]
+    sep_idx = clean.index("--") if "--" in clean else len(clean)
+    head = clean[:sep_idx]
+    if not head:
+        return None
+
+    base0 = Path(head[0].replace("\\", "/")).name.lower()
+    base0_norm = base0[:-4] if base0.endswith(".exe") else base0
+    if base0_norm in ("execution-governor", "execution_governor", "governor_hook.py"):
+        if len(head) >= 2 and head[1] == "record-ratchet":
+            return head[2:]
+        return None
+    if _is_python_bin(head[0]):
+        i = 1
+        while i < len(head):
+            tok = head[i]
+            if tok in ("-W", "-X"):
+                i += 2
+                continue
+            if tok.startswith(("-W", "-X")) and len(tok) > 2:
+                i += 1
+                continue
+            if tok in _PY_STARTUP_FLAGS:
+                i += 1
+                continue
+            if tok == "-m" and i + 1 < len(head):
+                mod = head[i + 1].lower()
+                rem = head[i + 2 :]
+                if mod in ("execution_governor", "execution_governor.cli") and len(rem) >= 1 and rem[0] == "record-ratchet":
+                    return rem[1:]
+                return None
+            script_name = Path(tok.replace("\\", "/")).name.lower()
+            rem = head[i + 1 :]
+            if script_name == "governor_hook.py" and len(rem) >= 1 and rem[0] == "record-ratchet":
+                return rem[1:]
+            return None
+    return None
+
+
+_RATCHET_RESET_DENY_REASON: str = (
+    "Execution Governor [ratchet.self_override_denied]: Agent shell commands may not invoke "
+    "`record-ratchet --status reset` without an explicit human [allow-ratchet] token in the "
+    "user turn. Pause for human review or have the user run `record-ratchet --status reset` directly."
+)
+
+
+def _inspect_ratchet_override_tokens(
+    tokens: list[str],
+    *,
+    platform_override: str,
+    depth: int,
+) -> str | None:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].strip("\"'")
+        if not tok or tok.startswith("#"):
+            return None
+        if _is_ratchet_env_assignment(tok):
+            return _RATCHET_ENV_DENY_REASON
+        low_tok = tok.lower()
+        if low_tok.startswith("$env:execution_governor_allow_ratchet="):
+            if _is_truthy_ratchet_env_value(tok.split("=", 1)[1]):
+                return _RATCHET_ENV_DENY_REASON
+            i += 1
+            continue
+        if (
+            low_tok == "$env:execution_governor_allow_ratchet"
+            and i + 2 < n
+            and tokens[i + 1].strip("\"'") == "="
+        ):
+            if _is_truthy_ratchet_env_value(tokens[i + 2]):
+                return _RATCHET_ENV_DENY_REASON
+            i += 3
+            continue
+        if tok in _COMPOUND_KEYWORDS or _ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        if tok in _SHELL_DECLARATION_BUILTINS:
+            for decl_tok in tokens[i + 1 :]:
+                clean_decl = decl_tok.strip("\"'")
+                if clean_decl.startswith("#"):
+                    break
+                if clean_decl.startswith(("-", "+")):
+                    continue
+                if _is_ratchet_env_assignment(clean_decl):
+                    return _RATCHET_ENV_DENY_REASON
+            return None
+        if tok == "setenv":
+            if (
+                i + 2 < n
+                and tokens[i + 1].strip("\"'") == _RATCHET_ENV_VAR
+                and _is_truthy_ratchet_env_value(tokens[i + 2])
+            ):
+                return _RATCHET_ENV_DENY_REASON
+            return None
+
+        base = Path(tok.replace("\\", "/")).name.lower()
+        base_norm = base[:-4] if base.endswith(".exe") else base
+        if base_norm == "env":
+            i += 1
+            while i < n:
+                etok = tokens[i].strip("\"'")
+                if etok.startswith("#"):
+                    return None
+                if etok == "--":
+                    i += 1
+                    break
+                if etok in _ENV_VAL_FLAGS:
+                    i += 2
+                    continue
+                if etok in ("-S", "--split-string"):
+                    if i + 1 < n and depth < 4:
+                        sub_reason = _find_ratchet_self_override_reason(
+                            tokens[i + 1],
+                            platform_override=platform_override,
+                            depth=depth + 1,
+                        )
+                        if sub_reason is not None:
+                            return sub_reason
+                    i += 2
+                    continue
+                if etok.startswith("--split-string="):
+                    if depth < 4:
+                        sub_reason = _find_ratchet_self_override_reason(
+                            etok.split("=", 1)[1],
+                            platform_override=platform_override,
+                            depth=depth + 1,
+                        )
+                        if sub_reason is not None:
+                            return sub_reason
+                    i += 1
+                    continue
+                if etok.startswith("-S") and len(etok) > 2:
+                    if depth < 4:
+                        sub_reason = _find_ratchet_self_override_reason(
+                            etok[2:],
+                            platform_override=platform_override,
+                            depth=depth + 1,
+                        )
+                        if sub_reason is not None:
+                            return sub_reason
+                    i += 1
+                    continue
+                if etok.startswith("-"):
+                    i += 1
+                    continue
+                if _is_ratchet_env_assignment(etok):
+                    return _RATCHET_ENV_DENY_REASON
+                if _ENV_ASSIGN_RE.match(etok):
+                    i += 1
+                    continue
+                break
+            continue
+        if base_norm == "nohup":
+            i += 1
+            continue
+        if base_norm == "nice":
+            i += 1
+            if i < n and tokens[i].strip("\"'") == "-n":
+                i += 2
+            elif i < n and tokens[i].strip("\"'").startswith("-"):
+                i += 1
+            continue
+        if base_norm == "timeout":
+            i += 1
+            while i < n:
+                ttok = tokens[i].strip("\"'")
+                if ttok == "--":
+                    i += 1
+                    break
+                if ttok in _TIMEOUT_VAL_FLAGS:
+                    i += 2
+                    continue
+                if ttok.startswith("-"):
+                    i += 1
+                    continue
+                # Skip the timeout duration positional argument.
+                i += 1
+                break
+            continue
+        if base_norm == "uv" and i + 1 < n and tokens[i + 1].strip("\"'") == "run":
+            i += 2
+            while i < n:
+                utok = tokens[i].strip("\"'")
+                if utok == "--":
+                    i += 1
+                    break
+                if utok in _UV_RUN_BOOL_FLAGS:
+                    i += 1
+                    continue
+                if utok in _UV_RUN_VAL_FLAGS:
+                    i += 2
+                    continue
+                if utok.startswith(_UV_RUN_VAL_PREFIXES):
+                    i += 1
+                    continue
+                break
+            continue
+        if base_norm == "uvx":
+            i += 1
+            while i < n:
+                utok = tokens[i].strip("\"'")
+                if utok == "--":
+                    i += 1
+                    break
+                if utok in _UVX_VAL_FLAGS:
+                    i += 2
+                    continue
+                if utok.startswith(_UVX_VAL_PREFIXES) or utok.startswith("-"):
+                    i += 1
+                    continue
+                break
+            continue
+        if base_norm in ("poetry", "pipenv") and i + 1 < n and tokens[i + 1].strip("\"'") == "run":
+            i += 2
+            continue
+        break
+
+    cmd_toks = tokens[i:]
+    if not cmd_toks:
+        return None
+
+    cmd_base = Path(cmd_toks[0].strip("\"'").replace("\\", "/")).name.lower()
+    cmd_base_norm = cmd_base[:-4] if cmd_base.endswith(".exe") else cmd_base
+    if cmd_base_norm == "eval" and len(cmd_toks) > 1 and depth < 4:
+        return _find_ratchet_self_override_reason(
+            " ".join(cmd_toks[1:]),
+            platform_override=platform_override,
+            depth=depth + 1,
+        )
+    if cmd_base_norm in _SUBSHELL_BINS and depth < 4:
+        j = 1
+        while j < len(cmd_toks):
+            st = cmd_toks[j].strip("\"'")
+            if st == "--":
+                break
+            if st == "-o" and j + 1 < len(cmd_toks):
+                j += 2
+                continue
+            if st.startswith("-") and not st.startswith("--") and "c" in st[1:]:
+                if j + 1 < len(cmd_toks):
+                    sub_reason = _find_ratchet_self_override_reason(
+                        cmd_toks[j + 1],
+                        platform_override=platform_override,
+                        depth=depth + 1,
+                    )
+                    if sub_reason is not None:
+                        return sub_reason
+                break
+            if not st.startswith("-"):
+                break
+            j += 1
+
+    extracted = _extract_reserve_run_args(cmd_toks)
+    if extracted is not None:
+        reserve_opts, child_toks = extracted
+        for opt in reserve_opts:
+            clean_opt = opt.strip("\"'")
+            if clean_opt == "--allow-ratchet" or clean_opt.startswith("--allow-ratchet="):
+                return _RATCHET_FLAG_DENY_REASON
+        if child_toks and depth < 4:
+            return _inspect_ratchet_override_tokens(
+                child_toks,
+                platform_override=platform_override,
+                depth=depth + 1,
+            )
+
+    ratchet_opts = _extract_record_ratchet_args(cmd_toks)
+    if ratchet_opts is not None:
+        k = 0
+        while k < len(ratchet_opts):
+            opt = ratchet_opts[k].strip("\"'")
+            if opt == "--status" and k + 1 < len(ratchet_opts):
+                if ratchet_opts[k + 1].strip("\"'").lower() == "reset":
+                    return _RATCHET_RESET_DENY_REASON
+                k += 2
+                continue
+            if opt.startswith("--status=") and opt.split("=", 1)[1].strip("\"'").lower() == "reset":
+                return _RATCHET_RESET_DENY_REASON
+            k += 1
+
+    return None
+
+
+def _find_ratchet_self_override_reason(
+    shell_src: str,
+    *,
+    platform_override: str = "",
+    depth: int = 0,
+) -> str | None:
+    if not shell_src.strip():
+        return None
+    for clause_str, _ended_bg in _split_shell_clauses_with_bg(shell_src):
+        if clause_str.lstrip().startswith("#"):
+            continue
+        raw_tokens = tokenize_shell_words(clause_str, platform_override=platform_override)
+        tokens = _strip_redirections(raw_tokens)
+        if not tokens:
+            continue
+        reason = _inspect_ratchet_override_tokens(
+            tokens,
+            platform_override=platform_override,
+            depth=depth,
+        )
+        if reason is not None:
+            return reason
+    return None
+
+
+def check_ratchet_self_override(
+    cmd: str,
+    last_user_input: str = "",
+    *,
+    platform_override: str = "",
+) -> str | None:
+    """Deny agent shell commands that self-supply ratchet overrides without human `[allow-ratchet]`."""
+    if "[allow-ratchet]" in last_user_input.lower():
+        return None
+    if not cmd.strip():
+        return None
+    low_cmd = cmd.lower()
+    if "ratchet" not in low_cmd and "allow" not in low_cmd:
+        return None
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not shell_src.strip():
+        return None
+    return _find_ratchet_self_override_reason(shell_src, platform_override=platform_override)
 
 
 def check_unleased_heavy_command(

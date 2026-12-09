@@ -4,7 +4,7 @@
 
 # Execution Governor
 
-Parallel coding agents fail on physical host limits long before model capability saturates: concurrent worktrees oversubscribe CPU and RAM, collide on ports, launch multi-hour runs on dirty source trees, flood context windows with unredirected stdout, or hang on bare REPLs. **`execution-governor`** is a zero-dependency Python 3.9+ stdlib control plane enforcing cross-repo `fcntl`/`msvcrt` CPU and RAM leases, Apple Silicon P-core detection, a live RSS `SIGTERM -> SIGKILL` memory watchdog, SHA-256 dirty-tree preflight gates, and actionable JSON tool-boundary denials at **`0.240 ms` warm p50** and **`0` LLM tokens**.
+Parallel coding agents fail on physical host limits long before model capability saturates: concurrent worktrees oversubscribe CPU and RAM, collide on ports, launch multi-hour runs on dirty source trees, flood context windows with unredirected stdout, or hang on bare REPLs. **`execution-governor`** is a zero-dependency Python 3.9+ stdlib control plane enforcing cross-repo `fcntl`/`msvcrt` CPU and RAM leases, Apple Silicon P-core detection, a live RSS `SIGTERM -> SIGKILL` memory watchdog, SHA-256 dirty-tree preflight gates, non-voluntary ratchet trial/discard circuit breakers, and actionable JSON tool-boundary denials at **`0.146 ms` warm p50** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/execution-governor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/execution-governor/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -21,18 +21,18 @@ Runs deterministically across `UserPromptSubmit` / `PreInvocation`, `PreToolUse`
 ## Benchmarks & Runtime Overhead
 
 <!-- BENCHMARK_TABLE_START -->
-Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`42` unit tests, `6,081` `src/` LOC, `mypy --strict` across `9` modules, **`0` LLM tokens**). Warm in-process `decide()` evaluates absent-config no-ops in `0.029 ms` p50 (`0.064 ms` p99) and aggregates **`0.240 ms` p50** (`0.831 ms` p95, **`0.907 ms` p99**) across `1,800` iterations, versus **`131.411 ms` p50** for cold standalone subprocess hooks:
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`52` unit tests, `7,806` `src/` LOC, `mypy --strict` across `9` modules, **`0` LLM tokens**). Warm in-process `decide()` evaluates absent-config no-ops in `0.031 ms` p50 (`0.036 ms` p99) and aggregates **`0.146 ms` p50** (`0.726 ms` p95, **`0.791 ms` p99**) across `1,800` iterations, versus **`140.216 ms` p50** for cold standalone subprocess hooks:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
-| PreToolUse: warm no-op (absent `.agents/harness.json`) | 300 | 0.029 | 0.036 | 0.064 | 32,443 | 0 |
-| PreToolUse: universal shell hang guard (`python3` REPL block) | 300 | 0.014 | 0.016 | 0.024 | 67,621 | 0 |
-| PreToolUse: `required_env` rewrite (Claude Code `updatedInput`) | 300 | 0.305 | 0.389 | 0.462 | 3,131 | 0 |
-| PreToolUse: `required_env` rewrite (Antigravity `overwrite`) | 300 | 0.338 | 0.408 | 0.464 | 2,855 | 0 |
-| PreToolUse: SHA-256 tree-digest preflight check (12 `.py` files) | 300 | 0.820 | 0.931 | 1.036 | 1,202 | 0 |
-| Stop: Dual-ETA slip check + uncovered-process scan | 300 | 0.065 | 0.076 | 0.106 | 14,885 | 0 |
-| **Aggregate warm in-process (`decide()`)** | **1,800** | **0.240** | **0.831** | **0.907** | **3,716** | **0** |
-| Cold hook subprocess (`python3 ./hooks/governor_hook.py`) | 15 | 131.411 | 144.519 | 158.325 | 7 | 0 |
+| PreToolUse: warm no-op (absent `.agents/harness.json`) | 300 | 0.031 | 0.033 | 0.036 | 32,377 | 0 |
+| PreToolUse: universal shell hang guard (`python3` REPL block) | 300 | 0.015 | 0.015 | 0.023 | 67,195 | 0 |
+| PreToolUse: `required_env` rewrite (Antigravity `overwrite`) | 300 | 0.218 | 0.236 | 0.273 | 4,528 | 0 |
+| PreToolUse: `required_env` rewrite (Claude Code `updatedInput`) | 300 | 0.163 | 0.169 | 0.174 | 6,127 | 0 |
+| PreToolUse: SHA-256 tree-digest preflight check (12 `.py` files) | 300 | 0.718 | 0.837 | 1.566 | 1,349 | 0 |
+| Stop: Dual-ETA slip check + uncovered-process scan | 300 | 0.069 | 0.074 | 0.090 | 14,295 | 0 |
+| **Aggregate warm in-process (`decide()`)** | **1,800** | **0.146** | **0.726** | **0.791** | **4,835** | **0** |
+| Cold hook subprocess (`python3 ./hooks/governor_hook.py`) | 15 | 140.216 | 154.703 | 162.955 | 7 | 0 |
 <!-- BENCHMARK_TABLE_END -->
 
 ---
@@ -125,7 +125,7 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 | `execution-governor stamp-preflight [--root DIR] -- <CMD...>` | Execute preflight verification and atomically write `.agents/state/preflight_receipt.json` |
 | `execution-governor clock status [--root DIR] [--json]` | Inspect immutable `roadmap_clock.json` and cumulative slip banner |
 | `execution-governor clock reset --original-eta <ISO>` | Explicitly reset `roadmap_clock.json` for a new campaign |
-| `execution-governor record-ratchet --status keep\|discard\|reset [opts]` | Persist optimization verdict in `.agents/state/ratchet_state.json` for stall circuit breaking |
+| `execution-governor record-ratchet --status keep\|discard\|infra\|reset [opts]` | Persist optimization verdict (`typo` aliases `infra`) in `.agents/state/ratchet_state.json` for discard and trial-budget circuit breaking |
 | `execution-governor digest [--root DIR] [--glob PAT...]` | Print deterministic SHA-256 source-tree digest |
 | `execution-governor explain [opts]` | Inspect structured `GovernorDecision`, rule ID, wire payload, and `config_warnings` |
 
@@ -160,7 +160,7 @@ flowchart LR
 3. **Immutable ETA Clock, Canary Wall Ceiling, Swarm Budgets & Ratchet Stall Breaker (`schedule.py`):**
    - Locks `original_eta_utc` once in `.agents/state/roadmap_clock.json` and injects a `[HARNESS CLOCK]` banner at `UserPromptSubmit`/`PreInvocation`.
    - Blocks Markdown timing/memory/ETA tables containing bare `ESTIMATE`, `TBD`, or `MISSING` placeholders (`schedule.unmeasured_estimate_denied`), projects multi-unit runs from recorded `canary_receipts.json` against `max_stage_wall_minutes` (`schedule.wall_ceiling_denied`), enforces `.agents/swarm_budget.json` cutoffs (`budget.cutoff_exceeded`), and blocks slipped `Stop` replies claiming unnegated `"on track"`/`"on schedule"` or ETA without citing both `"original"` and `"slip"` (`schedule.unreported_slip_denied`).
-   - Tracks `keep`/`discard`/`reset` optimization verdicts in `.agents/state/ratchet_state.json` via `record-ratchet` and pauses heavy commands (`ratchet.stall_human_review_required`) once consecutive discards hit `max_ratchet_discards`.
+   - Automatically tracks heavy probe launches (`unrecorded_heavy_runs`) and `keep`/`discard`/`infra`/`reset` verdicts in `.agents/state/ratchet_state.json` via `record-ratchet`. Auto-refunds sub-5s non-OOM CLI/syntax failures (`rc != 0`), rejects `--status infra` laundering on passing or `>= 5s` runs, blocks agent shell self-resets (`ratchet.self_override_denied`), and pauses heavy commands once consecutive discards hit `max_ratchet_discards` (`ratchet.stall_human_review_required`) or total trials since reset hit `max_ratchet_trials_per_reset` (default `6` when discards are enabled; `ratchet.trial_budget_human_review_required`).
 4. **Shell Hang Firewall, Heavy Stdout Guard, Artifact Safety & Worktree Port Isolation (`shell_safety.py`):**
    - Active globally even without `.agents/harness.json`: blocks bare Python REPLs (`shell.interactive_repl_denied`), open-stdin hook invocations (`shell.hook_stdin_hang_denied`), macOS Polars + `fork` deadlocks (`shell.macos_polars_fork_denied`), and detached `nohup`/`setsid ... &` or `disown` without `wait` (`shell.detached_background_denied`).
    - Workspace protections block unleased heavy runs when `require_lease_for_heavy_commands` is enabled (`lease.unleased_heavy_command_denied`, override `[allow-unleased]`), forbidden `--force` rebuild flags (`artifact.force_flag_denied`), `rm -rf` and `shutil.rmtree` targeting `protected_output_dirs` or inside `finally:` blocks (`artifact.protected_dir_delete_denied`), inline sweeps over `frozen_eval_metrics` (`budget.inline_outcome_sweep_denied`), unredirected heavy command stdout when `require_heavy_log_redirect` is enabled (`heavy_cmd.unredirected_stdout`), runaway unedited worker probe loops (`solo_loop.circuit_breaker`, with line-0 root-prompt protection and brain transcript fallback), and auto-inject missing `required_env` thread caps plus deterministic linked-worktree `COMPOSE_PROJECT_NAME` / `GOVERNOR_WORKTREE_PORT_OFFSET` isolation (`env.required_injected`).
@@ -189,11 +189,11 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-plan
 
 | Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
 |---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.476 ms` p50 · `140` tests |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`4.05 ms` p50) · `36` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.228 ms` p50 · `74` tests |
-| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, stall breaker & worktree port isolation | `0.240 ms` p50 · `42` tests |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`3.04 ms` hook p50) · `25` tests |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `171` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks & 15-check Git eval auditing | `0.430 ms` p50 · `90` tests |
+| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, trial/discard stall breaker & worktree port isolation | `0.146 ms` p50 · `52` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`0.649 ms` hook p50) · `32` tests |
 
 ---
 

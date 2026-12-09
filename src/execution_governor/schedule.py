@@ -1,12 +1,16 @@
 """Immutable Dual-ETA roadmap clock, canary receipts, wall-clock ceiling, and swarm budgets."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
+import time
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +104,7 @@ def fmt_slip(minutes: int) -> str:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
+    tmp_name = ""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp", dir=str(path.parent))
@@ -108,7 +113,53 @@ def _atomic_write_json(path: Path, data: Any) -> None:
             fh.write("\n")
         os.replace(tmp_name, path)
     except OSError:
-        pass
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+
+
+@contextlib.contextmanager
+def _exclusive_state_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize read-modify-write updates to persisted ratchet state files."""
+    fd = -1
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        yield
+        return
+
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _read_json(path: Path) -> Any:
@@ -604,7 +655,11 @@ def _cmd_hash(cmd: str) -> str:
 
 def _strip_exported_prefix(cmd: str, required_env: dict[str, str]) -> str:
     s = cmd.strip()
-    keys = set(required_env.keys()) | {"COMPOSE_PROJECT_NAME", "GOVERNOR_WORKTREE_PORT_OFFSET"}
+    keys = set(required_env.keys()) | {
+        "COMPOSE_PROJECT_NAME",
+        "GOVERNOR_WORKTREE_PORT_OFFSET",
+        "EXECUTION_GOVERNOR_ALLOW_RATCHET",
+    }
     if s.startswith("export "):
         for sep in (" && ", "\n"):
             if sep in s:
@@ -898,10 +953,283 @@ def ratchet_state_path(root: Path) -> Path:
     return root / ".agents" / "state" / "ratchet_state.json"
 
 
+def _ratchet_lock_path(root: Path) -> Path:
+    return root / ".agents" / "state" / ".ratchet_state.lock"
+
+
+def _safe_nonneg_int(mapping: Mapping[str, Any], key: str) -> int:
+    raw = mapping.get(key, 0)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return 0
+
+
+def is_reserve_run_command(cmd: str) -> bool:
+    """Return True if shell command invokes `execution-governor reserve run` (or legacy wrapper)."""
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    return bool(_RESERVE_RUN_RE.search(shell_src))
+
+
+def _clause_is_record_ratchet(clause: str) -> bool:
+    toks = _tokenize_shell(clause)
+    if not toks:
+        return False
+    head = toks[: toks.index("--")] if "--" in toks else toks
+    return "record-ratchet" in head
+
+
+def _clause_is_ratchet_exempt(clause: str, cfg: HarnessConfig) -> bool:
+    stripped = clause.strip()
+    preflight_cmd = cfg.preflight_command.strip()
+    if preflight_cmd and stripped == preflight_cmd:
+        return True
+    toks = _tokenize_shell(stripped)
+    if not toks:
+        return True
+    head = toks[: toks.index("--")] if "--" in toks else toks
+    if "record-ratchet" in head or "stamp-preflight" in head:
+        return True
+    inner, _ = unwrap_runner_tokens(toks)
+    check_toks = inner if inner else toks
+    if preflight_cmd and " ".join(check_toks) == preflight_cmd:
+        return True
+    return any(t in ("--help", "-h", "--dry-check") for t in check_toks)
+
+
 def read_ratchet_state(root: Path) -> dict[str, Any] | None:
     """Read persisted ratchet state if present and valid JSON."""
     loaded = _read_json(ratchet_state_path(root))
     return loaded if isinstance(loaded, dict) else None
+
+
+def _extract_ratchet_state_fields(existing: dict[str, Any] | None) -> dict[str, Any]:
+    consecutive_discards = 0
+    unrecorded_heavy_runs = 0
+    trials_since_reset = 0
+    consecutive_infra = 0
+    total_keeps = 0
+    total_discards = 0
+    total_infra = 0
+    last_kept_metric: float | None = None
+    last_heavy_duration_seconds: float | None = None
+    last_heavy_rc: int | None = None
+    last_heavy_stopped = False
+    history: list[dict[str, Any]] = []
+
+    if isinstance(existing, dict):
+        consecutive_discards = _safe_nonneg_int(existing, "consecutive_discards")
+        unrecorded_heavy_runs = _safe_nonneg_int(existing, "unrecorded_heavy_runs")
+        trials_since_reset = _safe_nonneg_int(existing, "trials_since_reset")
+        consecutive_infra = _safe_nonneg_int(existing, "consecutive_infra")
+        total_keeps = _safe_nonneg_int(existing, "total_keeps")
+        total_discards = _safe_nonneg_int(existing, "total_discards")
+        total_infra = _safe_nonneg_int(existing, "total_infra")
+        raw_lkm = existing.get("last_kept_metric")
+        if isinstance(raw_lkm, (int, float)) and not isinstance(raw_lkm, bool):
+            last_kept_metric = float(raw_lkm)
+        raw_dur = existing.get("last_heavy_duration_seconds")
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and float(raw_dur) >= 0.0:
+            last_heavy_duration_seconds = float(raw_dur)
+        raw_rc = existing.get("last_heavy_rc")
+        if isinstance(raw_rc, int) and not isinstance(raw_rc, bool):
+            last_heavy_rc = int(raw_rc)
+        last_heavy_stopped = bool(existing.get("last_heavy_stopped", False))
+        raw_hist = existing.get("history")
+        if isinstance(raw_hist, list):
+            history = [entry for entry in raw_hist if isinstance(entry, dict)]
+
+    return {
+        "consecutive_discards": consecutive_discards,
+        "unrecorded_heavy_runs": unrecorded_heavy_runs,
+        "trials_since_reset": trials_since_reset,
+        "consecutive_infra": consecutive_infra,
+        "total_keeps": total_keeps,
+        "total_discards": total_discards,
+        "total_infra": total_infra,
+        "last_kept_metric": last_kept_metric,
+        "last_heavy_duration_seconds": last_heavy_duration_seconds,
+        "last_heavy_rc": last_heavy_rc,
+        "last_heavy_stopped": last_heavy_stopped,
+        "history": history,
+    }
+
+
+def record_ratchet_heavy_run(
+    root: Path,
+    cmd: str = "",
+    *,
+    name: str = "",
+    increment: int = 1,
+    duration_seconds: float | None = None,
+    exit_code: int | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically increment `unrecorded_heavy_runs` in `.agents/state/ratchet_state.json`."""
+    delta = max(1, int(increment))
+    cur_dt = utc_now(now_dt)
+    ts_str = fmt_iso_utc(cur_dt)
+
+    with _exclusive_state_lock(_ratchet_lock_path(root)):
+        existing = read_ratchet_state(root)
+        f = _extract_ratchet_state_fields(existing)
+        unrecorded_heavy_runs = int(f["unrecorded_heavy_runs"]) + delta
+        dur_val = round(max(0.0, float(duration_seconds)), 4) if duration_seconds is not None else None
+        rc_val = int(exit_code) if exit_code is not None else None
+
+        state: dict[str, Any] = {
+            "consecutive_discards": f["consecutive_discards"],
+            "unrecorded_heavy_runs": unrecorded_heavy_runs,
+            "trials_since_reset": f["trials_since_reset"],
+            "consecutive_infra": f["consecutive_infra"],
+            "total_keeps": f["total_keeps"],
+            "total_discards": f["total_discards"],
+            "total_infra": f["total_infra"],
+            "last_status": existing.get("last_status") if isinstance(existing, dict) else None,
+            "last_metric": existing.get("last_metric") if isinstance(existing, dict) else None,
+            "last_kept_metric": f["last_kept_metric"],
+            "last_note": str(existing.get("last_note") or "") if isinstance(existing, dict) else "",
+            "last_heavy_run_at_utc": ts_str,
+            "last_heavy_cmd": cmd.strip()[:240],
+            "last_heavy_duration_seconds": dur_val,
+            "last_heavy_rc": rc_val,
+            "last_heavy_stopped": False,
+            "updated_at_utc": ts_str,
+            "history": f["history"],
+        }
+        if name:
+            state["last_heavy_name"] = name
+        _atomic_write_json(ratchet_state_path(root), state)
+        return state
+
+
+def finalize_ratchet_heavy_run(
+    root: Path,
+    *,
+    elapsed_seconds: float,
+    exit_code: int,
+    stopped: bool = False,
+    min_duration_seconds: float = 5.0,
+    cmd: str = "",
+    name: str = "",
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Record completed `reserve run` duration/rc and auto-refund sub-threshold CLI/syntax failures."""
+    cur_dt = utc_now(now_dt)
+    ts_str = fmt_iso_utc(cur_dt)
+    dur_val = round(max(0.0, float(elapsed_seconds)), 4)
+    rc_val = int(exit_code)
+    refunded = (
+        rc_val != 0
+        and not stopped
+        and float(min_duration_seconds) > 0.0
+        and dur_val < float(min_duration_seconds)
+    )
+
+    with _exclusive_state_lock(_ratchet_lock_path(root)):
+        existing = read_ratchet_state(root)
+        f = _extract_ratchet_state_fields(existing)
+        unrecorded_heavy_runs = int(f["unrecorded_heavy_runs"])
+        total_infra = int(f["total_infra"])
+        history: list[dict[str, Any]] = list(f["history"])
+        last_status = existing.get("last_status") if isinstance(existing, dict) else None
+
+        if refunded:
+            unrecorded_heavy_runs = max(0, unrecorded_heavy_runs - 1)
+            total_infra += 1
+            last_status = "infra_auto"
+            history.append(
+                {
+                    "status": "infra_auto",
+                    "metric": None,
+                    "duration_seconds": dur_val,
+                    "exit_code": rc_val,
+                    "note": f"auto-refunded fast failure ({dur_val:.2f}s < {min_duration_seconds:.1f}s, rc={rc_val})",
+                    "ts": ts_str,
+                }
+            )
+            if len(history) > 100:
+                history = history[-100:]
+
+        state: dict[str, Any] = {
+            "consecutive_discards": f["consecutive_discards"],
+            "unrecorded_heavy_runs": unrecorded_heavy_runs,
+            "trials_since_reset": f["trials_since_reset"],
+            "consecutive_infra": f["consecutive_infra"],
+            "total_keeps": f["total_keeps"],
+            "total_discards": f["total_discards"],
+            "total_infra": total_infra,
+            "last_status": last_status,
+            "last_metric": existing.get("last_metric") if isinstance(existing, dict) else None,
+            "last_kept_metric": f["last_kept_metric"],
+            "last_note": str(existing.get("last_note") or "") if isinstance(existing, dict) else "",
+            "last_heavy_run_at_utc": (
+                existing.get("last_heavy_run_at_utc") if isinstance(existing, dict) else ts_str
+            ),
+            "last_heavy_cmd": (
+                cmd.strip()[:240]
+                if cmd.strip()
+                else (str(existing.get("last_heavy_cmd") or "") if isinstance(existing, dict) else "")
+            ),
+            "last_heavy_duration_seconds": dur_val,
+            "last_heavy_rc": rc_val,
+            "last_heavy_stopped": bool(stopped),
+            "refunded": refunded,
+            "updated_at_utc": ts_str,
+            "history": history,
+        }
+        if name:
+            state["last_heavy_name"] = name
+        elif isinstance(existing, dict) and existing.get("last_heavy_name"):
+            state["last_heavy_name"] = existing["last_heavy_name"]
+        _atomic_write_json(ratchet_state_path(root), state)
+        return state
+
+
+def record_post_tool_ratchet_run(
+    root: Path,
+    cfg: HarnessConfig,
+    cmd: str,
+    *,
+    duration_seconds: float | None = None,
+    exit_code: int | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Track unleased heavy command completions in PostToolUse without double-counting `reserve run`."""
+    if not cfg.ratchet_enabled:
+        return None
+    if (
+        exit_code is not None
+        and int(exit_code) != 0
+        and duration_seconds is not None
+        and cfg.min_ratchet_heavy_duration_seconds > 0.0
+        and float(duration_seconds) < cfg.min_ratchet_heavy_duration_seconds
+    ):
+        return None
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not shell_src.strip():
+        return None
+
+    pending_unrecorded = 0
+    for clause in _split_clauses_simple(shell_src):
+        if _clause_is_record_ratchet(clause):
+            pending_unrecorded = max(0, pending_unrecorded - 1)
+            continue
+        if is_reserve_run_command(clause):
+            # `reserve run` already incremented `unrecorded_heavy_runs` at launch.
+            continue
+        if matches_heavy_command(clause, cfg) and not _clause_is_ratchet_exempt(clause, cfg):
+            pending_unrecorded += 1
+
+    if pending_unrecorded <= 0:
+        return None
+    return record_ratchet_heavy_run(
+        root,
+        cmd,
+        increment=pending_unrecorded,
+        duration_seconds=duration_seconds,
+        exit_code=exit_code,
+        now_dt=now_dt,
+    )
 
 
 def record_ratchet_outcome(
@@ -910,76 +1238,117 @@ def record_ratchet_outcome(
     metric: float | None = None,
     note: str = "",
     *,
+    cfg: HarnessConfig | None = None,
+    force_infra: bool = False,
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Record a ratchet outcome (`keep`, `discard`, or `reset`) into `.agents/state/ratchet_state.json`."""
-    norm_status = status.strip().lower()
-    if norm_status not in ("keep", "discard", "reset"):
-        raise ValueError(f"Invalid ratchet status {status!r}; expected one of 'keep', 'discard', 'reset'")
+    """Record a ratchet outcome (`keep`, `discard`, `reset`, or `infra`/`typo`) into `ratchet_state.json`."""
+    raw_status = status.strip().lower()
+    norm_status = "infra" if raw_status == "typo" else raw_status
+    if norm_status not in ("keep", "discard", "reset", "infra"):
+        raise ValueError(
+            f"Invalid ratchet status {status!r}; expected one of 'keep', 'discard', 'reset', 'infra', 'typo'"
+        )
 
     cur_dt = utc_now(now_dt)
     ts_str = fmt_iso_utc(cur_dt)
-    existing = read_ratchet_state(root)
-
-    consecutive_discards = 0
-    total_keeps = 0
-    total_discards = 0
-    last_kept_metric: float | None = None
-    history: list[dict[str, Any]] = []
-
-    if isinstance(existing, dict):
-        raw_cd = existing.get("consecutive_discards", 0)
-        if isinstance(raw_cd, int) and not isinstance(raw_cd, bool) and raw_cd >= 0:
-            consecutive_discards = raw_cd
-        raw_tk = existing.get("total_keeps", 0)
-        if isinstance(raw_tk, int) and not isinstance(raw_tk, bool) and raw_tk >= 0:
-            total_keeps = raw_tk
-        raw_td = existing.get("total_discards", 0)
-        if isinstance(raw_td, int) and not isinstance(raw_td, bool) and raw_td >= 0:
-            total_discards = raw_td
-        raw_lkm = existing.get("last_kept_metric")
-        if isinstance(raw_lkm, (int, float)) and not isinstance(raw_lkm, bool):
-            last_kept_metric = float(raw_lkm)
-        raw_hist = existing.get("history")
-        if isinstance(raw_hist, list):
-            history = [entry for entry in raw_hist if isinstance(entry, dict)]
-
     metric_val = float(metric) if metric is not None else None
-    if norm_status == "discard":
-        consecutive_discards += 1
-        total_discards += 1
-    elif norm_status == "keep":
-        consecutive_discards = 0
-        total_keeps += 1
-        if metric_val is not None:
-            last_kept_metric = metric_val
-    else:
-        consecutive_discards = 0
+    min_dur = cfg.min_ratchet_heavy_duration_seconds if cfg is not None else 5.0
+    max_consec_infra = cfg.max_consecutive_ratchet_infra if cfg is not None else 3
 
-    history.append(
-        {
-            "status": norm_status,
-            "metric": metric_val,
-            "note": note,
-            "ts": ts_str,
+    with _exclusive_state_lock(_ratchet_lock_path(root)):
+        existing = read_ratchet_state(root)
+        f = _extract_ratchet_state_fields(existing)
+        consecutive_discards = int(f["consecutive_discards"])
+        unrecorded_heavy_runs = int(f["unrecorded_heavy_runs"])
+        trials_since_reset = int(f["trials_since_reset"])
+        consecutive_infra = int(f["consecutive_infra"])
+        total_keeps = int(f["total_keeps"])
+        total_discards = int(f["total_discards"])
+        total_infra = int(f["total_infra"])
+        last_kept_metric: float | None = f["last_kept_metric"]
+        last_heavy_dur: float | None = f["last_heavy_duration_seconds"]
+        last_heavy_rc: int | None = f["last_heavy_rc"]
+        last_heavy_stopped: bool = bool(f["last_heavy_stopped"])
+        history: list[dict[str, Any]] = list(f["history"])
+
+        if norm_status == "discard":
+            consecutive_discards += 1
+            trials_since_reset += 1
+            total_discards += 1
+            consecutive_infra = 0
+            unrecorded_heavy_runs = max(0, unrecorded_heavy_runs - 1)
+        elif norm_status == "keep":
+            consumed = max(1, unrecorded_heavy_runs)
+            consecutive_discards = 0
+            unrecorded_heavy_runs = 0
+            trials_since_reset += consumed
+            total_keeps += 1
+            consecutive_infra = 0
+            if metric_val is not None:
+                last_kept_metric = metric_val
+        elif norm_status == "infra":
+            if not force_infra:
+                if last_heavy_rc == 0:
+                    raise ValueError(
+                        "Cannot record status 'infra' after a zero-exit run (rc=0); "
+                        "record 'keep' or 'discard' instead."
+                    )
+                if last_heavy_stopped:
+                    raise ValueError(
+                        "Cannot record status 'infra' after an RSS/memory watchdog stop; "
+                        "record 'discard' instead."
+                    )
+                if last_heavy_dur is not None and min_dur > 0.0 and last_heavy_dur >= min_dur:
+                    raise ValueError(
+                        f"Cannot record status 'infra' for a run lasting {last_heavy_dur:.2f}s "
+                        f"(>= {min_dur:.1f}s threshold); record 'keep' or 'discard' instead."
+                    )
+                if max_consec_infra > 0 and consecutive_infra >= max_consec_infra:
+                    raise ValueError(
+                        f"Consecutive infra/typo records reached ceiling ({consecutive_infra}/{max_consec_infra}); "
+                        "fix the invocation error or record a real outcome / human reset."
+                    )
+            unrecorded_heavy_runs = max(0, unrecorded_heavy_runs - 1)
+            total_infra += 1
+            consecutive_infra += 1
+        else:
+            consecutive_discards = 0
+            unrecorded_heavy_runs = 0
+            trials_since_reset = 0
+            consecutive_infra = 0
+
+        history.append(
+            {
+                "status": norm_status,
+                "metric": metric_val,
+                "note": note,
+                "ts": ts_str,
+            }
+        )
+        if len(history) > 100:
+            history = history[-100:]
+
+        state: dict[str, Any] = {
+            "consecutive_discards": consecutive_discards,
+            "unrecorded_heavy_runs": unrecorded_heavy_runs,
+            "trials_since_reset": trials_since_reset,
+            "consecutive_infra": consecutive_infra,
+            "total_keeps": total_keeps,
+            "total_discards": total_discards,
+            "total_infra": total_infra,
+            "last_status": norm_status,
+            "last_metric": metric_val,
+            "last_kept_metric": last_kept_metric,
+            "last_note": note,
+            "last_heavy_duration_seconds": last_heavy_dur,
+            "last_heavy_rc": last_heavy_rc,
+            "last_heavy_stopped": last_heavy_stopped,
+            "updated_at_utc": ts_str,
+            "history": history,
         }
-    )
-    if len(history) > 100:
-        history = history[-100:]
-
-    state: dict[str, Any] = {
-        "consecutive_discards": consecutive_discards,
-        "total_keeps": total_keeps,
-        "total_discards": total_discards,
-        "last_status": norm_status,
-        "last_metric": metric_val,
-        "last_kept_metric": last_kept_metric,
-        "last_note": note,
-        "updated_at_utc": ts_str,
-        "history": history,
-    }
-    _atomic_write_json(ratchet_state_path(root), state)
-    return state
+        _atomic_write_json(ratchet_state_path(root), state)
+        return state
 
 
 def check_ratchet_stall(
@@ -987,26 +1356,57 @@ def check_ratchet_stall(
     root: Path,
     cfg: HarnessConfig,
     last_input: str = "",
+    *,
+    force_heavy: bool = False,
 ) -> str | None:
-    """Deny heavy commands once consecutive ratchet discards reach `cfg.max_ratchet_discards`."""
-    if cfg.max_ratchet_discards <= 0:
+    """Deny heavy commands when consecutive-discard or per-reset trial ratchet ceilings are reached."""
+    if not cfg.ratchet_enabled:
         return None
     if "[allow-ratchet]" in last_input.lower():
         return None
-    if not matches_heavy_command(cmd, cfg):
-        return None
+
+    if not force_heavy:
+        shell_src, _ = strip_heredoc_bodies(cmd)
+        if not (matches_heavy_command(cmd, cfg) or is_reserve_run_command(shell_src)):
+            return None
+        clauses = _split_clauses_simple(shell_src)
+        heavy_clauses = [
+            cl for cl in clauses if matches_heavy_command(cl, cfg) or is_reserve_run_command(cl)
+        ]
+        if heavy_clauses and all(_clause_is_ratchet_exempt(cl, cfg) for cl in heavy_clauses):
+            return None
+        if not heavy_clauses and len(clauses) == 1 and _clause_is_ratchet_exempt(clauses[0], cfg):
+            return None
 
     state = read_ratchet_state(root)
     if not isinstance(state, dict):
         return None
-    raw_discards = state.get("consecutive_discards", 0)
-    if not isinstance(raw_discards, int) or isinstance(raw_discards, bool):
-        return None
-    if raw_discards >= cfg.max_ratchet_discards:
+    consecutive_discards = _safe_nonneg_int(state, "consecutive_discards")
+    unrecorded_heavy_runs = _safe_nonneg_int(state, "unrecorded_heavy_runs")
+    trials_since_reset = _safe_nonneg_int(state, "trials_since_reset")
+
+    effective_discards = consecutive_discards + unrecorded_heavy_runs
+    if cfg.max_ratchet_discards > 0 and effective_discards >= cfg.max_ratchet_discards:
         return (
-            f"Execution Governor [ratchet.stall_human_review_required]: {raw_discards} consecutive "
-            f"ratchet discards reached ceiling ({cfg.max_ratchet_discards}). Open-loop optimization "
-            "must pause for human review; reset via `execution-governor record-ratchet --status reset` "
-            "or pass [allow-ratchet] in the user turn."
+            f"Execution Governor [ratchet.stall_human_review_required]: Ratchet stall ceiling reached "
+            f"({effective_discards}/{cfg.max_ratchet_discards}: "
+            f"consecutive_discards={consecutive_discards}, "
+            f"unrecorded_heavy_runs={unrecorded_heavy_runs}, "
+            f"trials_since_reset={trials_since_reset}). "
+            "If the latest run improved, record it via "
+            "`execution-governor record-ratchet --status keep`; otherwise pause for human review "
+            "and resume via `execution-governor record-ratchet --status reset` or [allow-ratchet]."
+        )
+
+    max_trials = cfg.effective_max_ratchet_trials_per_reset
+    effective_trials = trials_since_reset + unrecorded_heavy_runs
+    if max_trials > 0 and effective_trials >= max_trials:
+        return (
+            f"Execution Governor [ratchet.trial_budget_human_review_required]: Ratchet per-reset trial "
+            f"budget reached ({effective_trials}/{max_trials}: "
+            f"trials_since_reset={trials_since_reset}, "
+            f"unrecorded_heavy_runs={unrecorded_heavy_runs}). "
+            "Partial keeps do not reset the trial budget. Pause for human review and resume via "
+            "human-authorized `execution-governor record-ratchet --status reset` or [allow-ratchet]."
         )
     return None
