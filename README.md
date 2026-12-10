@@ -21,16 +21,16 @@ Runs deterministically across `UserPromptSubmit` / `PreInvocation`, `PreToolUse`
 ## Benchmarks & Runtime Overhead
 
 <!-- BENCHMARK_TABLE_START -->
-Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`52` unit tests, `7,806` `src/` LOC, `mypy --strict` across `9` modules, **`0` LLM tokens**). Warm in-process `decide()` evaluates absent-config no-ops in `0.031 ms` p50 (`0.036 ms` p99) and aggregates **`0.146 ms` p50** (`0.726 ms` p95, **`0.791 ms` p99**) across `1,800` iterations, versus **`140.216 ms` p50** for cold standalone subprocess hooks:
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`52` unit tests, `7,806` `src/` LOC, `mypy --strict` across `9` modules, **`0` LLM tokens**). Warm in-process `decide()` evaluates absent-config no-ops in `0.031 ms` median (`p50`; `0.036 ms` `p99`) and aggregates **`0.146 ms` median (`p50`)** (`0.726 ms` `p95`, **`0.791 ms` `p99`**) across `1,800` iterations, versus **`140.216 ms` median (`p50`)** for cold standalone subprocess hooks:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
 | PreToolUse: warm no-op (absent `.agents/harness.json`) | 300 | 0.031 | 0.033 | 0.036 | 32,377 | 0 |
-| PreToolUse: universal shell hang guard (`python3` REPL block) | 300 | 0.015 | 0.015 | 0.023 | 67,195 | 0 |
-| PreToolUse: `required_env` rewrite (Antigravity `overwrite`) | 300 | 0.218 | 0.236 | 0.273 | 4,528 | 0 |
-| PreToolUse: `required_env` rewrite (Claude Code `updatedInput`) | 300 | 0.163 | 0.169 | 0.174 | 6,127 | 0 |
-| PreToolUse: SHA-256 tree-digest preflight check (12 `.py` files) | 300 | 0.718 | 0.837 | 1.566 | 1,349 | 0 |
-| Stop: Dual-ETA slip check + uncovered-process scan | 300 | 0.069 | 0.074 | 0.090 | 14,295 | 0 |
+| PreToolUse: shell hang guard (blocks bare `python3` REPL) | 300 | 0.015 | 0.015 | 0.023 | 67,195 | 0 |
+| PreToolUse: required env-var injection (Antigravity `overwrite`) | 300 | 0.218 | 0.236 | 0.273 | 4,528 | 0 |
+| PreToolUse: required env-var injection (Claude Code `updatedInput`) | 300 | 0.163 | 0.169 | 0.174 | 6,127 | 0 |
+| PreToolUse: SHA-256 source-tree preflight check (12 `.py` files) | 300 | 0.718 | 0.837 | 1.566 | 1,349 | 0 |
+| Stop: Dual-ETA (original vs. revised) slip check + uncovered-process scan | 300 | 0.069 | 0.074 | 0.090 | 14,295 | 0 |
 | **Aggregate warm in-process (`decide()`)** | **1,800** | **0.146** | **0.726** | **0.791** | **4,835** | **0** |
 | Cold hook subprocess (`python3 ./hooks/governor_hook.py`) | 15 | 140.216 | 154.703 | 162.955 | 7 | 0 |
 <!-- BENCHMARK_TABLE_END -->
@@ -117,10 +117,10 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 
 | Command | Purpose |
 |---|---|
-| `execution-governor` (stdin JSON) | Evaluate Claude Code, Antigravity, or Gemini CLI lifecycle hook event and write wire JSON to stdout |
+| `execution-governor` (stdin JSON) | Evaluate Claude Code, Google Antigravity, or Gemini CLI lifecycle hook event and write wire JSON to stdout |
 | `execution-governor --self-test` | Run deterministic built-in self-check (no-op allow + REPL hang guard) |
 | `execution-governor reserve run <NAME> [opts] -- <CMD...>` | Acquire host CPU/RAM lease, spawn child process group, and run live RSS watchdog (exit `3` on watchdog kill, `4` on timeout) |
-| `execution-governor reserve adopt <NAME> [opts] <PGID...>` | Adopt running process group(s) into the host lease store and RSS watchdog |
+| `execution-governor reserve adopt <NAME> [opts] <PGID...>` | Adopt running process groups by process group ID (PGID) into the host lease store and RSS watchdog |
 | `execution-governor reserve status [--json]` | Inspect active host-singleton leases and remaining CPU/RAM headroom |
 | `execution-governor stamp-preflight [--root DIR] -- <CMD...>` | Execute preflight verification and atomically write `.agents/state/preflight_receipt.json` |
 | `execution-governor clock status [--root DIR] [--json]` | Inspect immutable `roadmap_clock.json` and cumulative slip banner |
@@ -187,7 +187,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-plan
 
 ## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
+| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) & Tests |
 |---|---|---|---|
 | [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
