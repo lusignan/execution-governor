@@ -5,10 +5,12 @@ import datetime as dt
 import io
 import json
 import os
+import shlex
+import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -2244,22 +2246,42 @@ class TestScheduleAndCanaryClock(unittest.TestCase):
 
             # Mixed compound inside reserve_run increments unrecorded_heavy_runs.
             record_ratchet_outcome(repo, "reset", note="fresh", cfg=cfg, now_dt=t0)
-            rc_mix = reserve_run(
-                "ff-mixed",
-                [
-                    "sh",
-                    "-c",
-                    f"{sys.executable} {script_stub} --fast-fail && {sys.executable} {script_stub}",
-                ],
-                root=repo,
-                cfg=cfg,
-                reads=1,
-                poll_seconds=0.01,
-                watchdog_poll_seconds=0.02,
-                lease_dir=lease_dir,
-                read_free_fn=lambda: 12.0,
-                footprint_fn=lambda _pid: (10 * MIB, 10 * MIB),
+            sh_bin = shutil.which("sh")
+            py_sh = shlex.quote(Path(sys.executable).as_posix())
+            mix_cmd = [
+                sh_bin or "sh",
+                "-c",
+                f"{py_sh} train_stage.py --fast-fail && {py_sh} train_stage.py",
+            ]
+
+            class _ZeroProc:
+                pid = os.getpid()
+                returncode = 0
+
+                def poll(self) -> int:
+                    return 0
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            popen_ctx = (
+                nullcontext()
+                if sh_bin
+                else mock.patch("execution_governor.broker.subprocess.Popen", return_value=_ZeroProc())
             )
+            with popen_ctx:
+                rc_mix = reserve_run(
+                    "ff-mixed",
+                    mix_cmd,
+                    root=repo,
+                    cfg=cfg,
+                    reads=1,
+                    poll_seconds=0.01,
+                    watchdog_poll_seconds=0.02,
+                    lease_dir=lease_dir,
+                    read_free_fn=lambda: 12.0,
+                    footprint_fn=lambda _pid: (10 * MIB, 10 * MIB),
+                )
             self.assertEqual(rc_mix, 0)
             st_mix = read_ratchet_state(repo)
             assert st_mix is not None
