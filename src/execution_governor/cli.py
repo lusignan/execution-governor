@@ -10,6 +10,8 @@ from typing import Any
 
 from execution_governor.adapters import ALLOW_ANTIGRAVITY, ALLOW_EMPTY, decide, explain_decision
 from execution_governor.broker import (
+    DEFAULT_GUARD_MODE,
+    GUARD_MODES,
     reserve_adopt,
     reserve_run,
     reserve_status_summary,
@@ -28,7 +30,7 @@ from execution_governor.schedule import (
     utc_now,
 )
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 _USAGE_SUMMARY = """usage: execution-governor [--version] [--self-test] <command> [options]
        execution-governor  (reads hook JSON from stdin and writes decision JSON to stdout)
@@ -59,10 +61,11 @@ def _cmd_reserve(argv: list[str]) -> int:
         print(
             "usage: execution-governor reserve {run|adopt|status} ...\n"
             "  run <NAME> [--cores N] [--limit-gib G] [--member-limit-mib M] "
-            "[--max-wait S] [--poll-seconds P] [--watchdog-poll-seconds W] [--reads R] "
-            "[--allow-ratchet] [--root DIR] -- <CMD...>\n"
+            "[--guard-mode {live-rss,lifetime-peak-sum}] [--max-wait S] [--poll-seconds P] "
+            "[--watchdog-poll-seconds W] [--reads R] [--allow-ratchet] [--root DIR] -- <CMD...>\n"
             "  adopt <NAME> [--cores N] [--limit-gib G] [--member-limit-mib M] "
-            "[--watchdog-poll-seconds W] [--root DIR] <PGID...>\n"
+            "[--guard-mode {live-rss,lifetime-peak-sum}] [--watchdog-poll-seconds W] "
+            "[--root DIR] <PGID...>\n"
             "  status [--json] [--root DIR] [--lease-dir DIR]"
         )
         return 0
@@ -96,6 +99,7 @@ def _cmd_reserve(argv: list[str]) -> int:
                     print(
                         f"  - {item['name']} (id={item['lease_id']}, pid={item['holder_pid']}, "
                         f"cores={item['cores']}, limit={float(item['limit_gib']):g} GiB, "
+                        f"mode={item.get('guard_mode', DEFAULT_GUARD_MODE)}, "
                         f"pgids={item['covered_pgids']}, repo={item['repo_root']})"
                     )
         return 0
@@ -113,6 +117,7 @@ def _cmd_reserve(argv: list[str]) -> int:
         parser.add_argument("--cores", type=int, default=None)
         parser.add_argument("--limit-gib", type=float, default=None)
         parser.add_argument("--member-limit-mib", type=float, default=None)
+        parser.add_argument("--guard-mode", choices=GUARD_MODES, default=DEFAULT_GUARD_MODE)
         parser.add_argument("--max-wait", type=float, default=None)
         parser.add_argument("--poll-seconds", type=float, default=None)
         parser.add_argument("--watchdog-poll-seconds", type=float, default=0.2)
@@ -134,6 +139,7 @@ def _cmd_reserve(argv: list[str]) -> int:
             cores=args.cores,
             limit_gib=args.limit_gib,
             member_limit_mib=args.member_limit_mib,
+            guard_mode=args.guard_mode,
             max_wait_s=args.max_wait,
             poll_seconds=args.poll_seconds,
             watchdog_poll_seconds=args.watchdog_poll_seconds,
@@ -149,6 +155,7 @@ def _cmd_reserve(argv: list[str]) -> int:
         parser.add_argument("--cores", type=int, default=None)
         parser.add_argument("--limit-gib", type=float, default=None)
         parser.add_argument("--member-limit-mib", type=float, default=None)
+        parser.add_argument("--guard-mode", choices=GUARD_MODES, default=DEFAULT_GUARD_MODE)
         parser.add_argument("--watchdog-poll-seconds", type=float, default=0.2)
         parser.add_argument("--root", default=None)
         parser.add_argument("--lease-dir", default=None)
@@ -164,6 +171,7 @@ def _cmd_reserve(argv: list[str]) -> int:
             cores=args.cores,
             limit_gib=args.limit_gib,
             member_limit_mib=args.member_limit_mib,
+            guard_mode=args.guard_mode,
             watchdog_poll_seconds=args.watchdog_poll_seconds,
             lease_dir=adopt_lease_dir,
             log=lambda msg: print(msg, file=sys.stderr),

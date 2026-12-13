@@ -238,17 +238,23 @@ class TestRepoHygiene(unittest.TestCase):
         pyproject_version = match.group(1)
 
         plugin_data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject_version, "0.2.1")
+        self.assertEqual(pyproject_version, "0.2.2")
         self.assertEqual(plugin_data["version"], pyproject_version)
         self.assertEqual(execution_governor.__version__, pyproject_version)
 
         for sym in (
+            "DEFAULT_GUARD_MODE",
+            "DRY_RUN_EXEMPT_FLAGS",
+            "GUARD_MODES",
             "NON_HEAVY_ENTRYPOINT_BINARIES",
             "NON_HEAVY_PYTHON_MODULES",
             "PASSIVE_INSPECTION_BINARIES",
             "SegmentEntrypoint",
             "extract_executed_entrypoints",
+            "is_dry_run_exempt_command",
             "is_excluded_non_heavy_command",
+            "last_lease_summary_path",
+            "read_last_lease_summary",
         ):
             self.assertIn(sym, execution_governor.__all__)
             self.assertTrue(hasattr(execution_governor, sym), sym)

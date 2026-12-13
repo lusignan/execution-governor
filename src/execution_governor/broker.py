@@ -33,10 +33,18 @@ from execution_governor.schedule import (
     parse_iso_utc,
     record_ratchet_heavy_run,
 )
-from execution_governor.shell_safety import is_excluded_non_heavy_command
+from execution_governor.shell_safety import (
+    extract_executed_entrypoints,
+    is_dry_run_exempt_command,
+    is_excluded_non_heavy_command,
+    is_fast_fail_exempt_command,
+    resolve_ratchet_clearance,
+)
 
 GIB = 1024**3
 MIB = 1024**2
+GUARD_MODES: tuple[str, str] = ("live-rss", "lifetime-peak-sum")
+DEFAULT_GUARD_MODE: str = "live-rss"
 _PID_START_TIME_TOLERANCE_SEC = 2.0
 _DARWIN_PROC_PIDTBSDINFO = 3
 _DARWIN_SZOMB = 5
@@ -125,6 +133,30 @@ def _get_libproc() -> Any:
     return _LIBPROC
 
 
+def _normalize_guard_mode(guard_mode: str) -> str:
+    norm = guard_mode.strip().lower()
+    if norm not in GUARD_MODES:
+        raise ValueError(f"Invalid guard_mode {guard_mode!r}; expected one of {GUARD_MODES}")
+    return norm
+
+
+def last_lease_summary_path(root: Path) -> Path:
+    """Return `<root>/.agents/state/last_lease_summary.json`."""
+    return root / ".agents" / "state" / "last_lease_summary.json"
+
+
+def read_last_lease_summary(root: Path) -> dict[str, Any] | None:
+    """Read the latest persisted lease summary JSON under `root`, if present."""
+    path = last_lease_summary_path(root)
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 @dataclass
 class LeaseRecord:
     """Active host-level compute lease stored in `host_leases.json`."""
@@ -140,6 +172,7 @@ class LeaseRecord:
     started_at_utc: str
     started_epoch: float
     holder_start_epoch: float | None = None
+    guard_mode: str = DEFAULT_GUARD_MODE
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -154,6 +187,7 @@ class LeaseRecord:
             "started_at_utc": self.started_at_utc,
             "started_epoch": self.started_epoch,
             "holder_start_epoch": self.holder_start_epoch,
+            "guard_mode": self.guard_mode,
         }
 
     @classmethod
@@ -165,6 +199,8 @@ class LeaseRecord:
             holder_start_epoch: float | None = None
             if isinstance(raw_hse, (int, float)) and not isinstance(raw_hse, bool) and float(raw_hse) > 0.0:
                 holder_start_epoch = float(raw_hse)
+            raw_gm = str(data.get("guard_mode") or DEFAULT_GUARD_MODE).strip().lower()
+            guard_mode = raw_gm if raw_gm in GUARD_MODES else DEFAULT_GUARD_MODE
             return cls(
                 lease_id=str(data["lease_id"]),
                 name=str(data.get("name") or "unnamed"),
@@ -177,6 +213,7 @@ class LeaseRecord:
                 started_at_utc=str(data.get("started_at_utc") or ""),
                 started_epoch=float(data.get("started_epoch", 0.0)),
                 holder_start_epoch=holder_start_epoch,
+                guard_mode=guard_mode,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -871,6 +908,7 @@ def acquire_host_lease(
     poll_seconds: float | None = None,
     max_wait_s: float | None = None,
     covered_pgids: Sequence[int] = (),
+    guard_mode: str = DEFAULT_GUARD_MODE,
     lease_dir: Path | None = None,
     read_free_fn: Callable[[], float] = live_free_ram_gb,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
@@ -878,6 +916,7 @@ def acquire_host_lease(
     log: Callable[[str], None] | None = None,
 ) -> Iterator[LeaseRecord]:
     """Acquire a host-singleton CPU/RAM lease, releasing `host_leases.lock` before any sleep."""
+    eff_guard_mode = _normalize_guard_mode(guard_mode)
     eff_dir = resolve_lease_dir() if lease_dir is None else lease_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
     store_path = eff_dir / "host_leases.json"
@@ -932,6 +971,7 @@ def acquire_host_lease(
                     started_at_utc=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     started_epoch=round(now_dt.timestamp(), 3),
                     holder_start_epoch=round(holder_start, 3) if holder_start is not None else None,
+                    guard_mode=eff_guard_mode,
                 )
                 leases.append(rec)
                 _write_leases_unlocked(store_path, leases)
@@ -1146,12 +1186,50 @@ def _terminate_groups(
                 time.sleep(0.05)
 
 
+def _write_lease_summary_json(
+    path: Path,
+    *,
+    lease: LeaseRecord,
+    report: dict[str, Any],
+    elapsed_seconds: float,
+    exit_code: int | None = None,
+) -> None:
+    peaks_raw = report.get("peaks_mib")
+    peaks_str_keys: dict[str, float] = (
+        {str(k): float(v) for k, v in peaks_raw.items()} if isinstance(peaks_raw, dict) else {}
+    )
+    payload: dict[str, Any] = {
+        "lease_id": lease.lease_id,
+        "name": lease.name,
+        "repo_root": lease.repo_root,
+        "guard_mode": str(report.get("guard_mode") or lease.guard_mode),
+        "cores": lease.cores,
+        "limit_gib": lease.limit_gib,
+        "member_limit_mib": lease.member_limit_mib,
+        "top_gib": float(report.get("top_gib", 0.0)),
+        "top_lifetime_peak_sum_gib": float(report.get("top_lifetime_peak_sum_gib", 0.0)),
+        "max_member_mib": float(report.get("max_member_mib", 0.0)),
+        "peaks_mib": peaks_str_keys,
+        "qualification": str(report.get("qualification") or "qualified"),
+        "stopped": bool(report.get("stopped", False)),
+        "failed": bool(report.get("failed", False)),
+        "reasons": list(report.get("reasons") or []),
+        "kind": str(report.get("kind") or ""),
+        "exit_code": exit_code,
+        "elapsed_seconds": round(max(0.0, float(elapsed_seconds)), 4),
+        "finished_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    with contextlib.suppress(OSError):
+        _atomic_write_json(path, payload)
+
+
 def guard_process_groups(
     pgids: Sequence[int] | set[int],
     *,
     max_group_rss_gib: float = 8.0,
     max_worker_rss_mib: float = 2048.0,
     stop_floor_free_ram_gb: float = 4.0,
+    guard_mode: str = DEFAULT_GUARD_MODE,
     watchdog_poll_seconds: float = 0.2,
     grace_seconds: float = 5.0,
     procs_fn: Callable[[], list[tuple[int, int, int, str]]] = list_processes,
@@ -1160,12 +1238,14 @@ def guard_process_groups(
     log: Callable[[str], None] | None = None,
     child_proc: subprocess.Popen[Any] | None = None,
 ) -> dict[str, Any]:
-    """Monitor process groups and terminate on member RSS, group RSS, or host free-RAM breach."""
+    """Monitor process groups and terminate on member RSS, group RSS, peak-sum, or free-RAM breach."""
+    eff_guard_mode = _normalize_guard_mode(guard_mode)
     pg_set = {int(g) for g in pgids}
     group_limit_bytes = int(max_group_rss_gib * GIB) if max_group_rss_gib > 0 else 0
     worker_limit_bytes = int(max_worker_rss_mib * MIB) if max_worker_rss_mib > 0 else 0
 
     top_group_bytes = 0
+    top_lifetime_peak_sum_bytes = 0
     peaks: dict[int, int] = {}
     stopped = False
     reasons: list[str] = []
@@ -1181,10 +1261,21 @@ def guard_process_groups(
 
         if not members:
             max_member = max(peaks.values(), default=0)
+            if kind in ("worker_rss_overrun", "group_rss_overrun", "free_ram_floor"):
+                qualification = "measured_overrun"
+            elif kind == "lifetime_peak_sum_overrun" or (
+                group_limit_bytes > 0 and top_lifetime_peak_sum_bytes > group_limit_bytes
+            ):
+                qualification = "did_not_qualify"
+            else:
+                qualification = "qualified"
             return {
+                "guard_mode": eff_guard_mode,
                 "top_gib": round(top_group_bytes / GIB, 4),
+                "top_lifetime_peak_sum_gib": round(top_lifetime_peak_sum_bytes / GIB, 4),
                 "max_member_mib": round(max_member / MIB, 2),
                 "peaks_mib": {p: round(v / MIB, 2) for p, v in peaks.items()},
+                "qualification": qualification,
                 "stopped": stopped,
                 "failed": bool(reasons),
                 "reasons": reasons,
@@ -1192,19 +1283,22 @@ def guard_process_groups(
             }
 
         cur_sum = 0
+        lifetime_peak_sum = 0
         over_worker: list[tuple[int, int]] = []
         for pid in members:
             fp = footprint_fn(pid)
             if fp is None:
                 continue
             cur_b, peak_b = int(fp[0]), int(fp[1])
-            cur_sum += cur_b
             best = max(cur_b, peak_b)
+            cur_sum += cur_b
+            lifetime_peak_sum += best
             peaks[pid] = max(peaks.get(pid, 0), best)
             if worker_limit_bytes > 0 and best > worker_limit_bytes:
                 over_worker.append((pid, best))
 
         top_group_bytes = max(top_group_bytes, cur_sum)
+        top_lifetime_peak_sum_bytes = max(top_lifetime_peak_sum_bytes, lifetime_peak_sum)
         cur_free_gb = read_free_fn() if stop_floor_free_ram_gb > 0 else float("inf")
 
         breach_kind = ""
@@ -1226,6 +1320,16 @@ def guard_process_groups(
             breach_reason = (
                 f"host free memory {cur_free_gb:.2f} GB < {stop_floor_free_ram_gb:g} GB stop floor"
             )
+        elif (
+            eff_guard_mode == "lifetime-peak-sum"
+            and group_limit_bytes > 0
+            and lifetime_peak_sum > group_limit_bytes
+        ):
+            breach_kind = "lifetime_peak_sum_overrun"
+            breach_reason = (
+                f"lifetime peak sum {lifetime_peak_sum / GIB:.3f} GiB > "
+                f"{max_group_rss_gib:g} GiB group limit"
+            )
 
         if breach_reason and not stopped:
             stopped = True
@@ -1242,6 +1346,25 @@ def guard_process_groups(
         time.sleep(max(0.01, watchdog_poll_seconds))
 
 
+def _is_broker_fast_fail_exempt(cmd_str: str, cfg: HarnessConfig) -> bool:
+    if is_fast_fail_exempt_command(cmd_str):
+        return True
+    entrypoints = extract_executed_entrypoints(cmd_str)
+    non_excluded = [
+        ep
+        for ep in entrypoints
+        if not (ep.is_excluded or ep.is_passive or ep.is_governor_admin)
+    ]
+    if not non_excluded:
+        return False
+    heavy_eps = [ep for ep in non_excluded if matches_heavy_command(ep.stage_text, cfg)]
+    if not heavy_eps:
+        return False
+    return any(ep.is_fast_fail_exempt for ep in heavy_eps) and all(
+        ep.is_dry_run_exempt or ep.is_fast_fail_exempt for ep in heavy_eps
+    )
+
+
 def reserve_run(
     name: str,
     cmd: Sequence[str],
@@ -1251,33 +1374,46 @@ def reserve_run(
     cores: int | None = None,
     limit_gib: float | None = None,
     member_limit_mib: float | None = None,
+    guard_mode: str = DEFAULT_GUARD_MODE,
     max_wait_s: float | None = None,
     poll_seconds: float | None = None,
     watchdog_poll_seconds: float = 0.2,
     reads: int = 4,
     allow_ratchet: bool = False,
+    transcript_path: str = "",
     lease_dir: Path | None = None,
+    summary_path: Path | None = None,
     read_free_fn: Callable[[], float] = live_free_ram_gb,
     footprint_fn: Callable[[int], tuple[int, int] | None] = process_footprint_bytes,
     procs_fn: Callable[[], list[tuple[int, int, int, str]]] = list_processes,
     log: Callable[[str], None] | None = None,
 ) -> int:
     """Acquire a host lease, run `cmd` in its own process group under the RSS watchdog, and return exit code."""
+    eff_guard_mode = _normalize_guard_mode(guard_mode)
     eff_cfg = cfg or HarnessConfig(workspace_root=root)
     cmd_str = shlex.join(cmd)
-    ratchet_tracks_cmd = eff_cfg.ratchet_enabled and not is_excluded_non_heavy_command(cmd_str)
+    ratchet_checks_stall = (
+        eff_cfg.ratchet_enabled
+        and not is_excluded_non_heavy_command(cmd_str)
+        and not is_dry_run_exempt_command(cmd_str)
+    )
+    ratchet_records_run = ratchet_checks_stall and not _is_broker_fast_fail_exempt(cmd_str, eff_cfg)
     allow_env = os.environ.get("EXECUTION_GOVERNOR_ALLOW_RATCHET", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
-    if ratchet_tracks_cmd:
+    ratchet_authorized = bool(allow_ratchet or allow_env)
+    if not ratchet_authorized and transcript_path:
+        ratchet_authorized = resolve_ratchet_clearance(transcript_path=transcript_path).authorized
+    if ratchet_checks_stall:
         stall_reason = check_ratchet_stall(
             cmd_str,
             root,
             eff_cfg,
-            last_input="[allow-ratchet]" if (allow_ratchet or allow_env) else "",
+            last_input="[allow-ratchet]" if ratchet_authorized else "",
             force_heavy=True,
+            ratchet_authorized=ratchet_authorized,
         )
         if stall_reason is not None:
             if log is not None:
@@ -1303,6 +1439,7 @@ def reserve_run(
             reads=reads,
             poll_seconds=poll_seconds,
             max_wait_s=max_wait_s,
+            guard_mode=eff_guard_mode,
             lease_dir=lease_dir,
             read_free_fn=read_free_fn,
             log=log,
@@ -1319,7 +1456,7 @@ def reserve_run(
                 proc = subprocess.Popen(list(cmd), **popen_kwargs)
                 if cgroup_cap is not None:
                     cgroup_cap.attach_pid(proc.pid)
-                if ratchet_tracks_cmd:
+                if ratchet_records_run:
                     record_ratchet_heavy_run(root, cmd_str, name=name)
                 update_lease_covered_pgids(
                     lease.lease_id,
@@ -1332,6 +1469,7 @@ def reserve_run(
                     max_group_rss_gib=req_limit_gib,
                     max_worker_rss_mib=req_member_mib,
                     stop_floor_free_ram_gb=eff_cfg.stop_floor_free_ram_gb,
+                    guard_mode=eff_guard_mode,
                     watchdog_poll_seconds=watchdog_poll_seconds,
                     procs_fn=procs_fn,
                     footprint_fn=footprint_fn,
@@ -1341,7 +1479,14 @@ def reserve_run(
                 )
                 rc = proc.wait()
                 elapsed_s = max(0.0, time.monotonic() - run_start_mono)
-                if ratchet_tracks_cmd:
+                _write_lease_summary_json(
+                    summary_path or last_lease_summary_path(root),
+                    lease=lease,
+                    report=report,
+                    elapsed_seconds=elapsed_s,
+                    exit_code=int(rc),
+                )
+                if ratchet_records_run:
                     finalize_ratchet_heavy_run(
                         root,
                         elapsed_seconds=elapsed_s,
@@ -1373,14 +1518,17 @@ def reserve_adopt(
     cores: int | None = None,
     limit_gib: float | None = None,
     member_limit_mib: float | None = None,
+    guard_mode: str = DEFAULT_GUARD_MODE,
     watchdog_poll_seconds: float = 0.2,
     lease_dir: Path | None = None,
+    summary_path: Path | None = None,
     read_free_fn: Callable[[], float] = live_free_ram_gb,
     footprint_fn: Callable[[int], tuple[int, int] | None] = process_footprint_bytes,
     procs_fn: Callable[[], list[tuple[int, int, int, str]]] = list_processes,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Adopt already-running process groups into a host lease and RSS watchdog (`reads=0`)."""
+    eff_guard_mode = _normalize_guard_mode(guard_mode)
     eff_cfg = cfg or HarnessConfig(workspace_root=root)
     req_cores = eff_cfg.authorized_cores if cores is None else int(cores)
     req_limit_gib = eff_cfg.max_group_rss_gib if limit_gib is None else float(limit_gib)
@@ -1399,21 +1547,33 @@ def reserve_adopt(
         min_free_ram_gb=eff_cfg.min_free_ram_gb,
         reads=0,
         covered_pgids=pgids,
+        guard_mode=eff_guard_mode,
         lease_dir=lease_dir,
         read_free_fn=read_free_fn,
         log=log,
-    ):
-        return guard_process_groups(
+    ) as lease:
+        adopt_start_mono = time.monotonic()
+        report = guard_process_groups(
             pgids,
             max_group_rss_gib=req_limit_gib,
             max_worker_rss_mib=req_member_mib,
             stop_floor_free_ram_gb=eff_cfg.stop_floor_free_ram_gb,
+            guard_mode=eff_guard_mode,
             watchdog_poll_seconds=watchdog_poll_seconds,
             procs_fn=procs_fn,
             footprint_fn=footprint_fn,
             read_free_fn=read_free_fn,
             log=log,
         )
+        elapsed_s = max(0.0, time.monotonic() - adopt_start_mono)
+        _write_lease_summary_json(
+            summary_path or last_lease_summary_path(root),
+            lease=lease,
+            report=report,
+            elapsed_seconds=elapsed_s,
+            exit_code=None,
+        )
+        return report
 
 
 def _read_compat_lock_coverage(

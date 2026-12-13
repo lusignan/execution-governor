@@ -20,6 +20,7 @@ from execution_governor.shell_safety import (
     _split_shell_segments,
     extract_executed_entrypoints,
     is_python_command,
+    resolve_ratchet_clearance,
     strip_heredoc_bodies,
     tokenize_shell_words,
     unwrap_runner_tokens,
@@ -996,7 +997,16 @@ def _clause_is_ratchet_exempt(clause: str, cfg: HarnessConfig) -> bool:
     check_toks = inner if inner else toks
     if preflight_cmd and " ".join(check_toks) == preflight_cmd:
         return True
-    return any(t in ("--help", "-h", "--dry-check") for t in check_toks)
+    eps = extract_executed_entrypoints(stripped)
+    if eps:
+        non_excluded = [
+            ep
+            for ep in eps
+            if not (ep.is_excluded or ep.is_passive or ep.is_governor_admin)
+        ]
+        target_eps = non_excluded if non_excluded else eps
+        return all(ep.is_dry_run_exempt for ep in target_eps)
+    return False
 
 
 def read_ratchet_state(root: Path) -> dict[str, Any] | None:
@@ -1228,8 +1238,14 @@ def record_post_tool_ratchet_run(
         if any(ep.used_reserve_run for ep in non_excluded):
             # `reserve run` already incremented `unrecorded_heavy_runs` at launch.
             continue
-        heavy_stages = [ep.stage_text for ep in non_excluded if matches_heavy_command(ep.stage_text, cfg)]
-        if heavy_stages and not all(_clause_is_ratchet_exempt(st, cfg) for st in heavy_stages):
+        heavy_eps = [
+            ep
+            for ep in non_excluded
+            if not ep.is_dry_run_exempt
+            and not ep.is_fast_fail_exempt
+            and matches_heavy_command(ep.stage_text, cfg)
+        ]
+        if heavy_eps and not all(_clause_is_ratchet_exempt(ep.stage_text, cfg) for ep in heavy_eps):
             pending_unrecorded += 1
 
     if pending_unrecorded <= 0:
@@ -1370,11 +1386,22 @@ def check_ratchet_stall(
     last_input: str = "",
     *,
     force_heavy: bool = False,
+    preceding_assistant: str = "",
+    transcript_path: str = "",
+    ratchet_authorized: bool | None = None,
 ) -> str | None:
     """Deny heavy commands when consecutive-discard or per-reset trial ratchet ceilings are reached."""
     if not cfg.ratchet_enabled:
         return None
-    if "[allow-ratchet]" in last_input.lower():
+    if ratchet_authorized is None:
+        authorized = resolve_ratchet_clearance(
+            direct_user_input=last_input,
+            transcript_path=transcript_path,
+            preceding_assistant=preceding_assistant,
+        ).authorized
+    else:
+        authorized = ratchet_authorized
+    if authorized:
         return None
 
     if not force_heavy:
@@ -1382,7 +1409,7 @@ def check_ratchet_stall(
         heavy_stages: list[str] = []
         for segment in _split_shell_segments(shell_src):
             for ep in extract_executed_entrypoints(segment):
-                if ep.is_excluded or ep.is_passive or ep.is_governor_admin:
+                if ep.is_excluded or ep.is_passive or ep.is_governor_admin or ep.is_dry_run_exempt:
                     continue
                 if ep.used_reserve_run or matches_heavy_command(ep.stage_text, cfg):
                     heavy_stages.append(ep.stage_text)

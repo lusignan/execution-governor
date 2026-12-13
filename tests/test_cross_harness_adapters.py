@@ -35,6 +35,10 @@ from execution_governor.config import (
     load_harness_config_files,
 )
 from execution_governor.schedule import reset_roadmap_clock
+from execution_governor.shell_safety import (
+    has_human_ratchet_clearance,
+    turn_context_from_transcript,
+)
 
 
 class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
@@ -185,7 +189,7 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
         with redirect_stdout(buf_ver):
             rc_ver = main(["--version"])
         self.assertEqual(rc_ver, 0)
-        self.assertIn("0.2.1", buf_ver.getvalue())
+        self.assertIn("0.2.2", buf_ver.getvalue())
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_governed_repo(Path(tmp) / "repo")
@@ -865,6 +869,217 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
             bad_tr = tmp_dir / "malformed.jsonl"
             bad_tr.write_bytes(b"\xff\xfe{not valid json\nnot-json-either\n")
             self.assertEqual(last_user_input_from_transcript(str(bad_tr)), "")
+
+    def test_multi_message_turn_window_and_preceding_assistant_across_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 1. Antigravity JSONL: joins multiple human USER_INPUT rows across mid-turn tool calls
+            # and SYSTEM_MESSAGE notifications, stops at preceding zero-tool PLANNER_RESPONSE, and
+            # drops earlier turns before that Stop boundary.
+            agy_tr = tmp_dir / "agy_window.jsonl"
+            agy_rows = [
+                {"step_index": 0, "type": "USER_INPUT", "content": "[allow-ratchet] stale turn 1"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "response": "Hit ratchet.stall_human_review_required (3/3). Please confirm.",
+                },
+                {"step_index": 2, "type": "USER_INPUT", "content": "Approved"},
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "response": "Checking logs first.",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}],
+                },
+                {"step_index": 4, "type": "GENERIC", "content": "ok"},
+                {
+                    "step_index": 5,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "<SYSTEM_MESSAGE>\n[Message] sender=system content=[swarm] update\n</SYSTEM_MESSAGE>",
+                },
+                {"step_index": 6, "type": "USER_INPUT", "content": "also inspect stage 2"},
+                {
+                    "step_index": 7,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 train_stage.py"}}],
+                },
+            ]
+            agy_tr.write_text("\n".join(json.dumps(r) for r in agy_rows) + "\n", encoding="utf-8")
+            agy_ctx = turn_context_from_transcript(str(agy_tr))
+            self.assertTrue(agy_ctx.has_human_rows)
+            self.assertEqual(agy_ctx.user_input, "Approved\nalso inspect stage 2")
+            self.assertNotIn("stale turn 1", agy_ctx.user_input)
+            self.assertIn("ratchet.stall_human_review_required", agy_ctx.preceding_assistant)
+            self.assertEqual(last_user_input_from_transcript(str(agy_tr)), "Approved\nalso inspect stage 2")
+            self.assertTrue(
+                has_human_ratchet_clearance(
+                    agy_ctx.user_input,
+                    preceding_assistant=agy_ctx.preceding_assistant,
+                )
+            )
+
+            # Worker transcript with zero genuine human rows returns empty fallback without leaking SYSTEM_MESSAGE.
+            worker_tr = tmp_dir / "worker_only.jsonl"
+            worker_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "step_index": 0,
+                                "type": "SYSTEM_MESSAGE",
+                                "content": "<SYSTEM_MESSAGE>\n[Message] sender=system content=[allow-ratchet]\n</SYSTEM_MESSAGE>",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "PLANNER_RESPONSE",
+                                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}],
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            worker_ctx = turn_context_from_transcript(str(worker_tr))
+            self.assertFalse(worker_ctx.has_human_rows)
+            self.assertEqual(worker_ctx.user_input, "")
+            self.assertEqual(last_user_input_from_transcript(str(worker_tr)), "")
+
+            # 2. Claude Code JSONL: joins user messages across split narration + tool_use + tool_result + isMeta,
+            # stops at preceding zero-tool assistant Stop, and excludes isSidechain rows.
+            cc_tr = tmp_dir / "cc_window.jsonl"
+            cc_rows = [
+                {"type": "user", "message": {"role": "user", "content": "[allow-ratchet] older turn"}},
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Paused by ratchet.trial_budget_human_review_required (6/6).",
+                            }
+                        ],
+                    },
+                },
+                {"type": "user", "message": {"role": "user", "content": "Proceed"}},
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Inspecting state."}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "tu-1", "name": "Read", "input": {}}],
+                    },
+                },
+                {
+                    "type": "user",
+                    "toolUseResult": {"stdout": "ok"},
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "data"}],
+                    },
+                },
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "message": {"role": "user", "content": "meta note"},
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "also verify metrics"}],
+                    },
+                },
+            ]
+            cc_tr.write_text("\n".join(json.dumps(r) for r in cc_rows) + "\n", encoding="utf-8")
+            cc_ctx = turn_context_from_transcript(str(cc_tr))
+            self.assertTrue(cc_ctx.has_human_rows)
+            self.assertEqual(cc_ctx.user_input, "Proceed\nalso verify metrics")
+            self.assertNotIn("older turn", cc_ctx.user_input)
+            self.assertIn("ratchet.trial_budget_human_review_required", cc_ctx.preceding_assistant)
+            self.assertTrue(
+                has_human_ratchet_clearance(
+                    cc_ctx.user_input,
+                    preceding_assistant=cc_ctx.preceding_assistant,
+                )
+            )
+
+            cc_sidechain = tmp_dir / "cc_sidechain.jsonl"
+            cc_sidechain.write_text(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "isSidechain": True,
+                        "message": {"role": "user", "content": "[allow-ratchet] sidechain prompt"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(last_user_input_from_transcript(str(cc_sidechain)), "")
+
+            # 3. Gemini CLI JSON: joins user messages across tool-calling gemini rows and functionResponse,
+            # stopping at the preceding zero-tool gemini response.
+            gem_tr = tmp_dir / "gemini_window.json"
+            gem_tr.write_text(
+                json.dumps(
+                    {
+                        "sessionId": "gem-window",
+                        "messages": [
+                            {"id": "m0", "type": "user", "content": "[allow-ratchet] old turn"},
+                            {
+                                "id": "m1",
+                                "type": "gemini",
+                                "content": "Run `execution-governor record-ratchet --status reset` to continue.",
+                                "toolCalls": [],
+                            },
+                            {"id": "m2", "type": "user", "content": "Approved"},
+                            {
+                                "id": "m3",
+                                "type": "gemini",
+                                "content": "Checking status.",
+                                "toolCalls": [{"name": "run_shell_command", "args": {"command": "ls"}}],
+                            },
+                            {
+                                "id": "m4",
+                                "type": "user",
+                                "content": [
+                                    {
+                                        "functionResponse": {
+                                            "name": "run_shell_command",
+                                            "response": {"output": "ok"},
+                                        }
+                                    }
+                                ],
+                            },
+                            {"id": "m5", "type": "user", "content": [{"text": "check stage 2"}]},
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            gem_ctx = turn_context_from_transcript(str(gem_tr))
+            self.assertTrue(gem_ctx.has_human_rows)
+            self.assertEqual(gem_ctx.user_input, "Approved\ncheck stage 2")
+            self.assertNotIn("old turn", gem_ctx.user_input)
+            self.assertIn("record-ratchet --status reset", gem_ctx.preceding_assistant)
+            self.assertTrue(
+                has_human_ratchet_clearance(
+                    gem_ctx.user_input,
+                    preceding_assistant=gem_ctx.preceding_assistant,
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -159,8 +159,9 @@ def _receipt_timestamp_epoch(receipt: dict[str, Any], receipt_path: Path) -> flo
         return 0.0
 
 
-def _clause_is_preflight_exempt(clause: str, preflight_cmd: str) -> bool:
+def _clause_is_preflight_exempt(clause: str, cfg: HarnessConfig) -> bool:
     stripped = clause.strip()
+    preflight_cmd = cfg.preflight_command.strip()
     if preflight_cmd and stripped == preflight_cmd:
         return True
     try:
@@ -183,7 +184,13 @@ def _clause_is_preflight_exempt(clause: str, preflight_cmd: str) -> bool:
     head_before_sep = core_toks[: core_toks.index("--")] if "--" in core_toks else core_toks
     if "stamp-preflight" in head_before_sep:
         return True
-    return any(t in ("--help", "-h", "--dry-check") for t in core_toks)
+    eps = extract_executed_entrypoints(stripped)
+    heavy_eps = [ep for ep in eps if matches_heavy_command(ep.stage_text, cfg)]
+    if heavy_eps:
+        return all(ep.is_dry_run_exempt for ep in heavy_eps)
+    if eps:
+        return all(ep.is_dry_run_exempt for ep in eps)
+    return False
 
 
 def check_preflight_gate(
@@ -206,9 +213,9 @@ def check_preflight_gate(
     clauses, _ = _split_shell_clauses(shell_src)
     heavy_clauses = [cl for cl in clauses if matches_heavy_command(cl, cfg)]
     if heavy_clauses:
-        if all(_clause_is_preflight_exempt(cl, preflight_cmd) for cl in heavy_clauses):
+        if all(_clause_is_preflight_exempt(cl, cfg) for cl in heavy_clauses):
             return None
-    elif len(clauses) == 1 and _clause_is_preflight_exempt(clauses[0], preflight_cmd):
+    elif len(clauses) == 1 and _clause_is_preflight_exempt(clauses[0], cfg):
         return None
 
     receipt_rel = cfg.preflight_receipt.strip() or ".agents/state/preflight_receipt.json"

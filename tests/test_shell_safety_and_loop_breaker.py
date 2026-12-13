@@ -21,12 +21,15 @@ from tests.helpers import (
 )
 
 # isort: split
-from execution_governor.adapters import explain_decision
+from execution_governor.adapters import decide, explain_decision
 from execution_governor.config import discover_harness_config
+from execution_governor.schedule import read_ratchet_state, read_roadmap_clock, record_ratchet_outcome
 from execution_governor.shell_safety import (
+    _detect_worker_role,
     check_unredirected_heavy_stdout,
     extract_executed_entrypoints,
     inject_required_env,
+    is_dry_run_exempt_command,
     is_excluded_non_heavy_command,
 )
 
@@ -733,6 +736,591 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
             # Detached background nohup guard remains intact.
             d_bg = explain_decision(agy_cmd_payload("nohup python3 work.py &", repo))
             self.assertEqual(d_bg.rule_id, "shell.detached_background_denied")
+
+    def test_solo_loop_role_exemptions_and_builder_workload_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = make_governed_repo(
+                tmp_dir / "repo",
+                {
+                    "max_worker_unedited_probes": 3,
+                    "max_worker_solo_seconds": 600,
+                    "heavy_script_globs": ["pipelines/**/run_*.py"],
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                    "required_env": {},
+                },
+            )
+            now_dt = dt.datetime(2026, 11, 29, 17, 0, 0, tzinfo=dt.timezone.utc)
+            t_old = (now_dt - dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            t_recent = (now_dt - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1. All read-only POLA and verification worker roles are exempt from solo_loop.circuit_breaker.
+            exempt_roles = (
+                "scout",
+                "q-scout",
+                "scout-low",
+                "cross-audit",
+                "triad-audit",
+                "forensic",
+                "grunt",
+                "grunt-low",
+            )
+            for role_tag in exempt_roles:
+                tr = tmp_dir / f"role_{role_tag}.jsonl"
+                rows: list[dict[str, Any]] = [
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": t_old,
+                        "content": f"[swarm] @worker-1\n[{role_tag}] inspect and verify target",
+                    }
+                ]
+                for idx in range(5):
+                    rows.append(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": t_old,
+                            "toolCalls": [
+                                {
+                                    "name": "run_command",
+                                    "args": {
+                                        "CommandLine": f"python3 -c 'for i in range({idx + 2}): print(i)'"
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                tr.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+                d_ex = explain_decision(
+                    agy_cmd_payload(
+                        "python3 -c 'for i in range(5): eval_model(i)'",
+                        repo,
+                        transcript_path=str(tr),
+                    ),
+                    now=now_dt,
+                )
+                self.assertNotEqual(d_ex.rule_id, "solo_loop.circuit_breaker", role_tag)
+
+            # Claude Code sidechain [scout] and direct lastUserInput [grunt] override are also exempt.
+            cc_scout = tmp_dir / "cc_scout.jsonl"
+            cc_scout.write_text(
+                "\n".join(
+                    json.dumps(r)
+                    for r in (
+                        {
+                            "type": "user",
+                            "isSidechain": True,
+                            "timestamp": t_old,
+                            "content": "[scout] audit call paths",
+                        },
+                        {
+                            "type": "assistant",
+                            "timestamp": t_old,
+                            "message": {
+                                "content": [
+                                    {"type": "tool_use", "name": "Bash", "input": {"command": "python3 train_stage.py"}},
+                                    {"type": "tool_use", "name": "Bash", "input": {"command": "python3 train_stage.py"}},
+                                    {"type": "tool_use", "name": "Bash", "input": {"command": "python3 train_stage.py"}},
+                                ]
+                            },
+                        },
+                    )
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            d_cc_scout = explain_decision(
+                cc_cmd_payload("python3 train_stage.py", repo, transcript_path=str(cc_scout)),
+                now=now_dt,
+            )
+            self.assertNotEqual(d_cc_scout.rule_id, "solo_loop.circuit_breaker")
+
+            # 2. [builder*] and [dyad] workers ignore read-only metadata/path/signature python3 -c one-liners.
+            readonly_oneliners = (
+                "python3 -c \"import inspect, json; print(inspect.signature(json.loads))\"",
+                "python3 -c \"from pathlib import Path; print(Path('src').resolve())\"",
+                "python3 -c \"import sys, os; print(sys.version_info[:2], os.getcwd())\"",
+                "python3 -c \"import json; print(list(json.loads('{\\\"a\\\": 1}').keys()))\"",
+            )
+            for worker_tag in ("builder", "builder-xhigh", "builder-low", "dyad"):
+                tr = tmp_dir / f"role_{worker_tag}_ro.jsonl"
+                rows = [
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": t_old,
+                        "content": (
+                            f"[swarm] new board message #10\n[{worker_tag}] implement changes; "
+                            "note that `[scout]` and `[grunt]` are mentioned in prose only."
+                        ),
+                    }
+                ]
+                for cmd_ro in readonly_oneliners:
+                    rows.append(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": t_old,
+                            "toolCalls": [{"name": "run_command", "args": {"CommandLine": cmd_ro}}],
+                        }
+                    )
+                tr.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+                # Simple read-only python3 -c inspection is never blocked, even past solo time cap.
+                d_ro = explain_decision(
+                    agy_cmd_payload(
+                        "python3 -c \"import inspect; print(inspect.getsourcefile(inspect))\"",
+                        repo,
+                        transcript_path=str(tr),
+                    ),
+                    now=now_dt,
+                )
+                self.assertNotEqual(d_ro.rule_id, "solo_loop.circuit_breaker", worker_tag)
+
+            # Within time cap, 4 prior read-only inspections do NOT count toward the builder's cap.
+            tr_mixed = tmp_dir / "builder_mixed.jsonl"
+            mixed_rows: list[dict[str, Any]] = [
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": t_recent,
+                    "content": "[swarm] @build-1\n[builder-xhigh] implement feature",
+                }
+            ]
+            for cmd_ro in readonly_oneliners:
+                mixed_rows.append(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": t_recent,
+                        "toolCalls": [{"name": "run_command", "args": {"CommandLine": cmd_ro}}],
+                    }
+                )
+            # Dry-run heavy command also does not count as an unedited heavy probe.
+            mixed_rows.append(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": t_recent,
+                    "toolCalls": [
+                        {"name": "run_command", "args": {"CommandLine": "python3 train_stage.py --dry-run"}}
+                    ],
+                }
+            )
+            tr_mixed.write_text("\n".join(json.dumps(r) for r in mixed_rows) + "\n", encoding="utf-8")
+            d_first_heavy = explain_decision(
+                agy_cmd_payload(
+                    "python3 pipelines/vnext/run_stage.py --units 4",
+                    repo,
+                    transcript_path=str(tr_mixed),
+                ),
+                now=now_dt,
+            )
+            self.assertNotEqual(d_first_heavy.rule_id, "solo_loop.circuit_breaker")
+
+            # 3. [builder-xhigh] and [dyad] DO trip on consecutive heavy runs or inline eval/for loops.
+            tr_heavy = tmp_dir / "builder_heavy.jsonl"
+            heavy_rows: list[dict[str, Any]] = [
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": t_recent,
+                    "content": "[swarm] @build-2\n[builder-xhigh] run trials (exempt `[scout]` in docs)",
+                }
+            ]
+            for trial_cmd in (
+                "python3 pipelines/vnext/run_stage.py --units 4",
+                "python3 -c 'for alpha in [0.1, 0.2]: print(alpha)'",
+                "python3 -c 'print(_eval_fold(0))'",
+            ):
+                heavy_rows.append(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": t_recent,
+                        "toolCalls": [{"name": "run_command", "args": {"CommandLine": trial_cmd}}],
+                    }
+                )
+            tr_heavy.write_text("\n".join(json.dumps(r) for r in heavy_rows) + "\n", encoding="utf-8")
+
+            for next_heavy in (
+                "python3 train_stage.py --units 8",
+                "python3 -c 'for i in range(4): print(i)'",
+                "python3 -c 'print(eval_model(0.3))'",
+                "python3 - <<'EOF'\nfor x in [1, 2]:\n    print(x)\nEOF",
+            ):
+                d_trip = explain_decision(
+                    agy_cmd_payload(next_heavy, repo, transcript_path=str(tr_heavy)),
+                    now=now_dt,
+                )
+                self.assertEqual(d_trip.rule_id, "solo_loop.circuit_breaker", next_heavy)
+
+            # Even when heavy cap is reached, builder read-only one-liner remains allowed.
+            d_ro_after_heavy = explain_decision(
+                agy_cmd_payload(
+                    "python3 -c \"from pathlib import Path; print(Path('src').exists())\"",
+                    repo,
+                    transcript_path=str(tr_heavy),
+                ),
+                now=now_dt,
+            )
+            self.assertNotEqual(d_ro_after_heavy.rule_id, "solo_loop.circuit_breaker")
+
+            # 4. Birth-role precedence and leading-header-only parsing prevent false scout exemptions.
+            with self.subTest("birth_role_precedence_over_board_followup"):
+                tr_heavy_text = tr_heavy.read_text(encoding="utf-8")
+                followup = "@builder-1 [scout] found a bug in parser.py, fix it"
+                self.assertEqual(
+                    _detect_worker_role(tr_heavy_text, tr_heavy_text, followup),
+                    "builder-xhigh",
+                )
+                d_followup = explain_decision(
+                    agy_cmd_payload(
+                        "python3 train_stage.py --units 8",
+                        repo,
+                        transcript_path=str(tr_heavy),
+                        last_user_input=followup,
+                    ),
+                    now=now_dt,
+                )
+                self.assertEqual(d_followup.rule_id, "solo_loop.circuit_breaker")
+
+            with self.subTest("untagged_builder_followup_does_not_reclassify_as_scout"):
+                tr_untagged = tmp_dir / "untagged_builder_followup.jsonl"
+                followup = "@builder-1 [scout] found a bug in parser.py, fix it"
+                untagged_rows: list[dict[str, Any]] = [
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": t_recent,
+                        "content": "[swarm] @builder-1\nFix parser bug",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": t_recent,
+                        "toolCalls": [{"name": "run_command", "args": {"CommandLine": "python3 probe.py"}}],
+                    },
+                    {
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": t_recent,
+                        "content": followup,
+                    },
+                ]
+                for idx in range(3):
+                    untagged_rows.append(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": t_recent,
+                            "toolCalls": [
+                                {"name": "run_command", "args": {"CommandLine": f"python3 -c 'print({idx})'"}}
+                            ],
+                        }
+                    )
+                untagged_text = "\n".join(json.dumps(r) for r in untagged_rows) + "\n"
+                tr_untagged.write_text(untagged_text, encoding="utf-8")
+                self.assertIsNone(_detect_worker_role(untagged_text, untagged_text, followup))
+                d_untagged = explain_decision(
+                    agy_cmd_payload(
+                        "python3 -c 'print(99)'",
+                        repo,
+                        transcript_path=str(tr_untagged),
+                        last_user_input=followup,
+                    ),
+                    now=now_dt,
+                )
+                self.assertEqual(d_untagged.rule_id, "solo_loop.circuit_breaker")
+
+            prose_briefs = (
+                "[swarm] @builder-1\nFix parser bug reported by [scout] in #8",
+                "[swarm] @builder-1 Fix parser bug reported by [scout] in #8",
+                "Per [scout] findings, [builder-xhigh] implement fix",
+                (
+                    "You have just started. Your assignment (recorded on the board as #8 for @builder-1):\n\n"
+                    "Per [scout] findings, [builder-xhigh] implement fix"
+                ),
+                "[swarm] @builder-1\nFix parser bug.\n[scout] noticed line 42 is broken.",
+            )
+            for idx, brief in enumerate(prose_briefs):
+                with self.subTest("unanchored_prose_scout_mentions", idx=idx):
+                    tr_prose = tmp_dir / f"prose_brief_{idx}.jsonl"
+                    prose_rows: list[dict[str, Any]] = [
+                        {
+                            "step_index": 0,
+                            "type": "SYSTEM_MESSAGE",
+                            "created_at": t_recent,
+                            "content": brief,
+                        }
+                    ]
+                    for p_idx in range(3):
+                        prose_rows.append(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": t_recent,
+                                "toolCalls": [
+                                    {
+                                        "name": "run_command",
+                                        "args": {"CommandLine": f"python3 train_stage.py --units {p_idx + 1}"},
+                                    }
+                                ],
+                            }
+                        )
+                    prose_text = "\n".join(json.dumps(r) for r in prose_rows) + "\n"
+                    tr_prose.write_text(prose_text, encoding="utf-8")
+                    self.assertNotEqual(_detect_worker_role(prose_text, prose_text, ""), "scout")
+                    d_prose = explain_decision(
+                        agy_cmd_payload(
+                            "python3 train_stage.py --units 8",
+                            repo,
+                            transcript_path=str(tr_prose),
+                        ),
+                        now=now_dt,
+                    )
+                    self.assertEqual(d_prose.rule_id, "solo_loop.circuit_breaker")
+
+            with self.subTest("leading_header_builder_precedence_and_assignment_envelope"):
+                mixed_header = json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": t_recent,
+                        "content": "[swarm] @builder-1\n[scout] [builder-xhigh] implement fix",
+                    }
+                )
+                self.assertEqual(_detect_worker_role(mixed_header, mixed_header, ""), "builder-xhigh")
+
+                env_builder = "\n".join(
+                    (
+                        json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "[swarm] new board message #40"}),
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "SYSTEM_MESSAGE",
+                                "content": (
+                                    "You have just started. Your assignment (recorded on the board as #40 for @b1):\n\n"
+                                    "[builder-xhigh] [allow-large-diff]\nFix parser"
+                                ),
+                            }
+                        ),
+                    )
+                )
+                self.assertEqual(_detect_worker_role(env_builder, env_builder, ""), "builder-xhigh")
+
+                env_scout = "\n".join(
+                    (
+                        json.dumps({"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "[swarm] new board message #41"}),
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "SYSTEM_MESSAGE",
+                                "content": (
+                                    "You have just started. Your assignment (recorded on the board as #41 for @s1):\n\n"
+                                    "[scout] inspect call paths"
+                                ),
+                            }
+                        ),
+                    )
+                )
+                self.assertEqual(_detect_worker_role(env_scout, env_scout, ""), "scout")
+
+    def test_dry_run_and_help_exemptions_across_all_four_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_governed_repo(
+                Path(tmp) / "repo",
+                {
+                    "heavy_script_globs": ["pipelines/**/run_*.py"],
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                    "require_lease_for_heavy_commands": True,
+                    "require_heavy_log_redirect": True,
+                    "preflight_command": "execution-governor stamp-preflight -- pytest -q",
+                    "preflight_receipt": ".agents/state/preflight_receipt.json",
+                    "max_ratchet_discards": 2,
+                    "required_env": {},
+                },
+            )
+            (repo / "src").mkdir()
+            (repo / "src" / "trainer.py").write_text("X = 1\n", encoding="utf-8")
+            t0 = dt.datetime(2026, 11, 29, 12, 0, 0, tzinfo=dt.timezone.utc)
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+
+            exempt_flags = (
+                "--dry-run",
+                "--stage dry-run",
+                "--stage=dry-run",
+                "--list",
+                "--help",
+                "-h",
+                "--version",
+                "--check",
+                "--explain",
+            )
+            exempt_cmds: list[str] = []
+            for flag in exempt_flags:
+                exempt_cmds.append(f"python3 pipelines/vnext/run_stage.py {flag}")
+                exempt_cmds.append(f"python3 train_stage.py {flag}")
+            exempt_cmds.extend(
+                [
+                    "python3 -m pipelines.vnext.run_stage --stage dry-run",
+                    "python3 -m pipelines.vnext.run_stage --stage=dry-run",
+                    "./pipelines/vnext/run_stage.py --dry-run",
+                    "uv run --no-sync python3 pipelines/vnext/run_stage.py --list",
+                    "env FOO=1 python3 train_stage.py --check | head -n 20",
+                    'bash -c "python3 train_stage.py --explain"',
+                ]
+            )
+
+            blocked_rules = {
+                "lease.unleased_heavy_command_denied",
+                "preflight.dirty_tree_denied",
+                "heavy_cmd.unredirected_stdout",
+                "ratchet.stall_human_review_required",
+            }
+            for idx, cmd in enumerate(exempt_cmds):
+                eps = extract_executed_entrypoints(cmd)
+                self.assertTrue(eps, cmd)
+                self.assertTrue(is_dry_run_exempt_command(cmd), cmd)
+                d_pre = explain_decision(agy_cmd_payload(cmd, repo), now=t0)
+                self.assertNotIn(d_pre.rule_id, blocked_rules, f"{cmd} -> {d_pre.rule_id}")
+                decide(
+                    agy_cmd_payload(cmd, repo, event="PostToolUse", call_id=f"dry-{idx}", extra={"exitCode": 0}),
+                    now=t0,
+                )
+
+            # None of the dry-run/help invocations incremented ratchet or stamped roadmap clock.
+            self.assertIsNone(read_ratchet_state(repo))
+            self.assertIsNone(read_roadmap_clock(repo))
+
+            # Genuine non-dry-run heavy commands and compound bleed-through still trigger all 4 gates.
+            for unleased_cmd in (
+                "python3 pipelines/vnext/run_stage.py --units 16",
+                "python3 pipelines/vnext/run_stage.py --stage train",
+                "python3 pipelines/vnext/run_stage.py --dry-run && python3 pipelines/vnext/run_stage.py --units 16",
+                "python3 pipelines/vnext/run_stage.py --units 16 -- --help",
+                "python3 -m pipelines.vnext.run_stage --units 4",
+            ):
+                d_lease = explain_decision(agy_cmd_payload(unleased_cmd, repo), now=t0)
+                self.assertEqual(d_lease.rule_id, "lease.unleased_heavy_command_denied", unleased_cmd)
+
+            for noredir_cmd in (
+                "execution-governor reserve run s1 -- python3 pipelines/vnext/run_stage.py --units 16",
+                (
+                    "execution-governor reserve run s1 -- python3 pipelines/vnext/run_stage.py --dry-run && "
+                    "execution-governor reserve run s2 -- python3 pipelines/vnext/run_stage.py --units 16"
+                ),
+            ):
+                d_redir = explain_decision(agy_cmd_payload(noredir_cmd, repo), now=t0)
+                self.assertEqual(d_redir.rule_id, "heavy_cmd.unredirected_stdout", noredir_cmd)
+
+            for dirty_cmd in (
+                "execution-governor reserve run s1 -- python3 pipelines/vnext/run_stage.py --units 16 > run.log 2>&1",
+                (
+                    "execution-governor reserve run s1 -- python3 pipelines/vnext/run_stage.py --stage dry-run && "
+                    "execution-governor reserve run s2 -- python3 pipelines/vnext/run_stage.py --units 16 > run.log 2>&1"
+                ),
+            ):
+                d_dirty = explain_decision(agy_cmd_payload(dirty_cmd, repo), now=t0)
+                self.assertEqual(d_dirty.rule_id, "preflight.dirty_tree_denied", dirty_cmd)
+
+            # PostToolUse on compound dry-run && genuine heavy increments unrecorded_heavy_runs once.
+            decide(
+                agy_cmd_payload(
+                    "python3 pipelines/vnext/run_stage.py --dry-run && python3 pipelines/vnext/run_stage.py --units 16",
+                    repo,
+                    event="PostToolUse",
+                    call_id="real-1",
+                    extra={"exitCode": 0},
+                ),
+                now=t0,
+            )
+            st_after = read_ratchet_state(repo)
+            assert st_after is not None
+            self.assertEqual(st_after["unrecorded_heavy_runs"], 1)
+
+            # Even when ratchet is stalled, dry-run/help invocations remain unblocked.
+            record_ratchet_outcome(repo, "discard", note="d1", cfg=cfg, now_dt=t0)
+            record_ratchet_outcome(repo, "discard", note="d2", cfg=cfg, now_dt=t0)
+            d_dry_stalled = explain_decision(
+                agy_cmd_payload("python3 pipelines/vnext/run_stage.py --stage=dry-run", repo),
+                now=t0,
+            )
+            self.assertNotIn(d_dry_stalled.rule_id, blocked_rules)
+
+            # Eval, piped bash -s, shell comment, and value-taking option pairs must NOT bypass dry-run gates.
+            non_exempt_cases = (
+                'eval "python3 train_stage.py --epochs 50 #" --help',
+                'eval -- "python3 train_stage.py --epochs 50 #" --dry-run',
+                'eval "python3 pipelines/vnext/run_stage.py --units 8 #" --help',
+                'echo "python3 train_stage.py" | bash -s arg --help',
+                'echo "python3 pipelines/vnext/run_stage.py --units 8" | bash -eu -s arg --help',
+                'printf "%s\\n" "python3 train_stage.py --epochs 50" | sh -s -- --help',
+                "bash -s train_stage.py --help < script.sh",
+                "python3 train_stage.py --notes -h",
+                "python3 train_stage.py --tag --list",
+                "python3 pipelines/vnext/run_stage.py --run-label --dry-run",
+                "python3 train_stage.py -m --help --epochs 50",
+                "python3 train_stage.py --stage --help",
+                "python3 train_stage.py --epochs 50 # --help",
+                "python3 train_stage.py --tag -- --help",
+            )
+            for bypass_cmd in non_exempt_cases:
+                with self.subTest("non_exempt_dry_run_bypass_blocked", cmd=bypass_cmd):
+                    self.assertFalse(is_dry_run_exempt_command(bypass_cmd), bypass_cmd)
+                    # Stalled ratchet / lease / preflight / redirect must deny these live invocations.
+                    d_stalled = explain_decision(agy_cmd_payload(bypass_cmd, repo), now=t0)
+                    self.assertIn(d_stalled.rule_id, blocked_rules, f"{bypass_cmd} -> {d_stalled.rule_id}")
+
+            # Verify lease, stdout redirect, and preflight gates individually on a fresh (non-stalled) repo.
+            with tempfile.TemporaryDirectory() as tmp2:
+                repo2 = make_governed_repo(
+                    Path(tmp2) / "repo2",
+                    {
+                        "heavy_script_globs": ["pipelines/**/run_*.py"],
+                        "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                        "require_lease_for_heavy_commands": True,
+                        "require_heavy_log_redirect": True,
+                        "preflight_command": "execution-governor stamp-preflight -- pytest -q",
+                        "preflight_receipt": ".agents/state/preflight_receipt.json",
+                        "required_env": {},
+                    },
+                )
+                (repo2 / "src").mkdir()
+                (repo2 / "src" / "trainer.py").write_text("X = 1\n", encoding="utf-8")
+                gate_cmds = (
+                    (
+                        'eval "python3 train_stage.py --epochs 50 #" --help',
+                        'execution-governor reserve run s1 -- eval "python3 train_stage.py --epochs 50 #" --help',
+                    ),
+                    (
+                        'echo "python3 train_stage.py" | bash -s arg --help',
+                        'echo "python3 train_stage.py" | execution-governor reserve run s1 -- bash -s arg --help',
+                    ),
+                    (
+                        "python3 train_stage.py --notes -h",
+                        "execution-governor reserve run s1 -- python3 train_stage.py --notes -h",
+                    ),
+                    (
+                        "python3 train_stage.py --tag --list",
+                        "execution-governor reserve run s1 -- python3 train_stage.py --tag --list",
+                    ),
+                )
+                for unleased_c, leased_c in gate_cmds:
+                    with self.subTest("all_gates_enforce_bypass_cmd", cmd=unleased_c):
+                        d_l = explain_decision(agy_cmd_payload(unleased_c, repo2), now=t0)
+                        self.assertEqual(d_l.rule_id, "lease.unleased_heavy_command_denied", unleased_c)
+                        d_r = explain_decision(agy_cmd_payload(leased_c, repo2), now=t0)
+                        self.assertEqual(d_r.rule_id, "heavy_cmd.unredirected_stdout", leased_c)
+                        d_p = explain_decision(agy_cmd_payload(f"{leased_c} > run.log 2>&1", repo2), now=t0)
+                        self.assertEqual(d_p.rule_id, "preflight.dirty_tree_denied", leased_c)
+
+            # Genuine dry-run/help invocations alongside value-taking options, eval, or positional shell scripts remain exempt.
+            for ok_dry in (
+                'python3 train_stage.py --notes "baseline check" --dry-run',
+                "python3 train_stage.py --tag v2 --list",
+                "python3 train_stage.py --verbose --help",
+                "python3 train_stage.py --no-log --dry-run",
+                'eval "python3 train_stage.py --dry-run"',
+                "bash -eu train_stage.py --dry-run",
+            ):
+                with self.subTest("legitimate_dry_run_remains_exempt", cmd=ok_dry):
+                    self.assertTrue(is_dry_run_exempt_command(ok_dry), ok_dry)
+                    d_ok = explain_decision(agy_cmd_payload(ok_dry, repo), now=t0)
+                    self.assertNotIn(d_ok.rule_id, blocked_rules, f"{ok_dry} -> {d_ok.rule_id}")
 
 
 if __name__ == "__main__":

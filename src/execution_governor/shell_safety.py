@@ -10,7 +10,7 @@ import re
 import shlex
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -197,6 +197,216 @@ PASSIVE_INSPECTION_BINARIES: frozenset[str] = frozenset(
         "printf",
     }
 )
+DRY_RUN_EXEMPT_FLAGS: frozenset[str] = frozenset(
+    {
+        "--dry-run",
+        "--dry-check",
+        "--list",
+        "--help",
+        "-h",
+        "--version",
+        "--check",
+        "--explain",
+    }
+)
+_DRY_RUN_EXEMPT_LONG_FLAGS: frozenset[str] = DRY_RUN_EXEMPT_FLAGS - {"-h"}
+_DRY_RUN_VALUE_SHORT_OPTIONS: frozenset[str] = frozenset(
+    {"-m", "-o", "-t", "-c", "-k", "-e", "-p", "-l", "-u", "-w", "-b"}
+)
+_DRY_RUN_VALUE_LONG_OPTIONS: frozenset[str] = frozenset(
+    {
+        "--note",
+        "--notes",
+        "--tag",
+        "--tags",
+        "--label",
+        "--labels",
+        "--name",
+        "--title",
+        "--message",
+        "--msg",
+        "--comment",
+        "--comments",
+        "--desc",
+        "--description",
+        "--reason",
+        "--summary",
+        "--text",
+        "--prompt",
+        "--expr",
+        "--expression",
+        "--query",
+        "--filter",
+        "--pattern",
+        "--regex",
+        "--match",
+        "--glob",
+        "--prefix",
+        "--suffix",
+        "--format",
+        "--fmt",
+        "--template",
+        "--header",
+        "--footer",
+        "--delimiter",
+        "--sep",
+        "--separator",
+        "--encoding",
+        "--config",
+        "--cfg",
+        "--file",
+        "--path",
+        "--dir",
+        "--directory",
+        "--out",
+        "--output",
+        "--in",
+        "--input",
+        "--log",
+        "--logfile",
+        "--log-file",
+        "--log-dir",
+        "--out-dir",
+        "--output-dir",
+        "--data",
+        "--data-dir",
+        "--cache",
+        "--cache-dir",
+        "--checkpoint",
+        "--ckpt",
+        "--save",
+        "--load",
+        "--weights",
+        "--artifact",
+        "--artifacts",
+        "--manifest",
+        "--report",
+        "--results",
+        "--workdir",
+        "--cwd",
+        "--root",
+        "--stage",
+        "--stages",
+        "--step",
+        "--steps",
+        "--phase",
+        "--mode",
+        "--task",
+        "--job",
+        "--run",
+        "--run-id",
+        "--run-name",
+        "--exp",
+        "--experiment",
+        "--group",
+        "--project",
+        "--entity",
+        "--model",
+        "--arch",
+        "--backbone",
+        "--dataset",
+        "--split",
+        "--fold",
+        "--subset",
+        "--target",
+        "--metric",
+        "--loss",
+        "--optimizer",
+        "--scheduler",
+        "--device",
+        "--dtype",
+        "--precision",
+        "--seed",
+        "--epochs",
+        "--units",
+        "--batch",
+        "--batch-size",
+        "--lr",
+        "--learning-rate",
+        "--workers",
+        "--num-workers",
+        "--threads",
+        "--jobs",
+        "--timeout",
+        "--limit",
+        "--max-steps",
+        "--arg",
+        "--args",
+        "--key",
+        "--val",
+        "--value",
+        "--param",
+        "--params",
+        "--opt",
+        "--var",
+        "--env",
+        "--profile",
+        "--preset",
+        "--variant",
+        "--id",
+        "--uuid",
+        "--url",
+        "--uri",
+        "--host",
+        "--port",
+        "--user",
+        "--repo",
+        "--branch",
+        "--ref",
+        "--commit",
+    }
+)
+_DRY_RUN_VALUE_OPTION_SUFFIXES: tuple[str, ...] = (
+    "-note",
+    "-notes",
+    "-tag",
+    "-tags",
+    "-label",
+    "-labels",
+    "-name",
+    "-title",
+    "-message",
+    "-msg",
+    "-comment",
+    "-desc",
+    "-description",
+    "-reason",
+    "-text",
+    "-prompt",
+    "-expr",
+    "-query",
+    "-filter",
+    "-pattern",
+    "-prefix",
+    "-suffix",
+    "-format",
+    "-config",
+    "-file",
+    "-path",
+    "-dir",
+    "-output",
+    "-out",
+    "-log",
+    "-id",
+    "-key",
+    "-value",
+    "-stage",
+    "-mode",
+    "-model",
+    "-dataset",
+    "-split",
+    "-seed",
+    "-epochs",
+    "-units",
+    "-size",
+    "-workers",
+    "-threads",
+    "-url",
+    "-host",
+    "-port",
+    "-repo",
+    "-branch",
+)
 
 
 @dataclass(frozen=True)
@@ -214,6 +424,137 @@ class SegmentEntrypoint:
     used_reserve_run: bool = False
     used_uv_run: bool = False
     is_inline_python: bool = False
+    is_dry_run_exempt: bool = False
+    is_fast_fail_exempt: bool = False
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    """Active human turn window and immediately preceding assistant response from a transcript."""
+
+    user_input: str = ""
+    preceding_assistant: str = ""
+    has_human_rows: bool = False
+    latest_human_text: str = ""
+    ends_with_assistant_stop: bool = False
+    trailing_assistant_stop: str = ""
+
+
+@dataclass(frozen=True)
+class RatchetClearance:
+    """Resolved human ratchet authorization and actor lineage for a turn."""
+
+    authorized: bool = False
+    is_worker: bool = False
+    inherited_from_parent: bool = False
+
+
+_FAST_FAIL_FLAG_RE = re.compile(
+    r"^--[A-Za-z0-9_-]*fast-fail[A-Za-z0-9_-]*(?:=.*)?$",
+    re.IGNORECASE,
+)
+_FALSY_FLAG_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+_USER_INPUT_TAIL_BYTES = 512 * 1024
+_WORKER_HEAD_MAX_BYTES = 256 * 1024
+_MAX_PARENT_CLEARANCE_HOPS = 2
+_PARENT_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SENDER_HEADER_TOKEN_RE = re.compile(r"(?:^|[\s<>\[])sender=([^\s\]<>\"']+)", re.IGNORECASE)
+_SYSTEM_MESSAGE_PREAMBLE_RE = re.compile(
+    r"The following is a\s+<SYSTEM_MESSAGE>\s+not actually sent by the user\.[^\n]*",
+    re.IGNORECASE,
+)
+_SYSTEM_INJECTED_TAG_RE = re.compile(
+    r"<(system-reminder|local-command-caveat|local-command-stdout|system_message)>.*?</\1>",
+    re.DOTALL | re.IGNORECASE,
+)
+_NON_HUMAN_BLOCK_TYPES: frozenset[str] = frozenset(
+    {
+        "tool_result",
+        "tool_use",
+        "tool_call",
+        "function_response",
+        "functionresponse",
+        "function_call",
+        "functioncall",
+        "thinking",
+        "redacted_thinking",
+    }
+)
+_NON_HUMAN_ROW_KEYS: tuple[str, ...] = (
+    "toolUseResult",
+    "tool_use_result",
+    "toolResult",
+    "tool_result",
+    "toolCalls",
+    "tool_calls",
+    "functionResponse",
+    "function_response",
+    "functionCall",
+    "function_call",
+)
+_NON_HUMAN_BLOCK_KEYS: tuple[str, ...] = (
+    "tool_use_id",
+    "toolUseId",
+    "functionResponse",
+    "function_response",
+    "functionCall",
+    "function_call",
+    "toolResult",
+    "tool_result",
+)
+_NON_HUMAN_SOURCES: frozenset[str] = frozenset(
+    {"system", "tool", "assistant", "model", "agent", "hook"}
+)
+_ASSISTANT_TOOL_BLOCK_TYPES: frozenset[str] = frozenset(
+    {"tool_use", "tool_call", "function_call", "functioncall"}
+)
+_ASSISTANT_TOOL_ROW_LIST_KEYS: tuple[str, ...] = (
+    "tool_calls",
+    "toolCalls",
+    "function_calls",
+    "functionCalls",
+)
+_ASSISTANT_TOOL_ROW_OBJ_KEYS: tuple[str, ...] = (
+    "function_call",
+    "functionCall",
+    "tool_use",
+    "toolUse",
+    "tool_call",
+    "toolCall",
+)
+_ASSISTANT_TOOL_BLOCK_KEYS: tuple[str, ...] = (
+    "functionCall",
+    "function_call",
+    "toolUse",
+    "tool_use",
+    "toolCall",
+    "tool_call",
+)
+_RATCHET_FENCED_CODE_RE = re.compile(r"(```|~~~).*?\1", re.DOTALL)
+_RATCHET_LITERAL_TOKEN_RE = re.compile(r"\[allow-ratchet\]", re.IGNORECASE)
+_RATCHET_DIRECT_PHRASE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"(?:allow|reset|clear)\s+(?:the\s+)?ratchet|"
+    r"ratchet\s+reset"
+    r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_RATCHET_CONTEXTUAL_REPLY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:approved|proceed)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_RATCHET_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no|none|don['\u2019]?t|do\s+not|does\s+not|doesn['\u2019]?t|"
+    r"did\s+not|didn['\u2019]?t|can['\u2019]?t|cannot|could\s+not|couldn['\u2019]?t|"
+    r"won['\u2019]?t|will\s+not|would\s+not|wouldn['\u2019]?t|should\s+not|shouldn['\u2019]?t|"
+    r"must\s+not|mustn['\u2019]?t|without|avoid|refuse|deny|denied|reject|rejected|forbid|forbidden)\b",
+    re.IGNORECASE,
+)
+_RATCHET_ASSISTANT_RESET_CMD_RE = re.compile(
+    r"(?:record-ratchet[^\n]{0,120}\breset\b|\breset\b[^\n]{0,120}record-ratchet)",
+    re.IGNORECASE,
+)
 _RATCHET_ENV_DENY_REASON = (
     "Execution Governor [ratchet.self_override_denied]: Agent shell command attempts to set "
     "`EXECUTION_GOVERNOR_ALLOW_RATCHET` without explicit human `[allow-ratchet]` authorization "
@@ -239,6 +580,43 @@ _SWARM_MARKER_RE = re.compile(
     r"@(?:coordinator|all|[a-z][a-z0-9_-]*-[a-z0-9_-]+)\b)"
 )
 _MENTION_RE = re.compile(r"@[a-z][a-z0-9_-]*")
+_SOLO_LOOP_EXEMPT_ROLES: frozenset[str] = frozenset(
+    {
+        "scout",
+        "q-scout",
+        "scout-low",
+        "cross-audit",
+        "triad-audit",
+        "forensic",
+        "grunt",
+        "grunt-low",
+    }
+)
+_WORKER_ROLE_TAG_RE = re.compile(
+    r"\[(q-scout|scout-low|scout|cross-audit|triad-audit|forensic|grunt-low|grunt|"
+    r"builder[a-z0-9_-]*|dyad(?:[-_][a-z0-9_-]+)?)\]",
+    re.IGNORECASE,
+)
+_LEADING_HEADER_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:@[a-z][a-z0-9_-]*:?|\[[^\]]+\])\s*)+",
+    re.IGNORECASE,
+)
+_SWARM_ASSIGNMENT_PREFIX_RE = re.compile(
+    r"^\s*(?:\[Message\]\s+[^\n]*?\bcontent=)?(?:you\s+have\s+just\s+started\.?\s*)?"
+    r"your\s+assignment\b[^:\n]*:\s*",
+    re.IGNORECASE,
+)
+_SWARM_ENVELOPE_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"\[swarm\](?:\s+(?:@[a-z][a-z0-9_-]*:?|new\s+board\s+message\s+#\d+))?\s*|"
+    r"@[a-z][a-z0-9_-]*:?\s*|"
+    r"(?:\[Message\]\s+[^\n]*?\bcontent=)?(?:you\s+have\s+just\s+started\.?\s*)?your\s+assignment\b[^:\n]*:\s*|"
+    r"<swarm_worker>\s*"
+    r")$",
+    re.IGNORECASE,
+)
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _EDIT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "edit_file",
@@ -1447,31 +1825,235 @@ def _classify_governor_admin(clean: Sequence[str]) -> tuple[str, tuple[str, ...]
     return None
 
 
-def _extract_subshell_c_and_script(tokens: Sequence[str]) -> tuple[str | None, str | None]:
-    """Return `(inline_c_cmd, positional_script)` for `sh|bash|zsh ...` invocations."""
+def _is_value_taking_option(tok: str, low: str) -> bool:
+    if tok in _DRY_RUN_VALUE_SHORT_OPTIONS:
+        return True
+    if not low.startswith("--") or "=" in low:
+        return False
+    if low.startswith(("--no-", "--enable-", "--disable-", "--skip-")):
+        return False
+    return low in _DRY_RUN_VALUE_LONG_OPTIONS or low.endswith(_DRY_RUN_VALUE_OPTION_SUFFIXES)
+
+
+def _has_fast_fail_exempt_flag(args: Sequence[str]) -> bool:
+    """Return True if script arguments carry pre-confirmation fast-fail screening flags."""
+    n = len(args)
+    idx = 0
+    while idx < n:
+        tok = args[idx].strip("\"'")
+        if tok == "--":
+            break
+        low = tok.lower()
+        if low.startswith("--stage="):
+            stage_val = low.split("=", 1)[1].strip("\"'")
+            if "fast-fail" in stage_val:
+                return True
+            idx += 1
+            continue
+        if low == "--stage":
+            if idx + 1 < n:
+                nxt = args[idx + 1].strip("\"'")
+                if nxt == "--":
+                    break
+                if "fast-fail" in nxt.lower():
+                    return True
+            idx += 2
+            continue
+        if _FAST_FAIL_FLAG_RE.fullmatch(low) is not None:
+            if not low.startswith(("--no-", "--disable-")):
+                if "=" in low:
+                    rhs = low.split("=", 1)[1].strip("\"'")
+                    if rhs not in _FALSY_FLAG_VALUES:
+                        return True
+                else:
+                    return True
+            idx += 1
+            continue
+        if _is_value_taking_option(tok, low):
+            if idx + 1 < n and args[idx + 1].strip("\"'") == "--":
+                break
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
+def _has_dry_run_exempt_flag(args: Sequence[str]) -> bool:
+    """Return True if script arguments carry lightweight non-compute/help/dry-run flags."""
+    n = len(args)
+    idx = 0
+    while idx < n:
+        tok = args[idx].strip("\"'")
+        if tok == "--":
+            break
+        low = tok.lower()
+        if tok == "-h" or low in _DRY_RUN_EXEMPT_LONG_FLAGS or low == "--stage=dry-run":
+            return True
+        if low == "--stage":
+            if idx + 1 < n:
+                nxt = args[idx + 1].strip("\"'")
+                if nxt == "--":
+                    break
+                if nxt.lower() == "dry-run":
+                    return True
+            idx += 2
+            continue
+        if _is_value_taking_option(tok, low):
+            if idx + 1 < n and args[idx + 1].strip("\"'") == "--":
+                break
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
+def _parse_subshell_invocation(tokens: Sequence[str]) -> tuple[str | None, str | None, int]:
+    """Return `(inline_c_cmd, positional_script, script_idx)` for `sh|bash|zsh ...` invocations."""
     j = 1
     n = len(tokens)
+    read_stdin = False
     while j < n:
         st = tokens[j].strip("\"'")
-        if st == "--":
+        if st in ("--", "-"):
             j += 1
             break
-        if st in ("-o", "+o", "-O", "+O") and j + 1 < n:
+        if st in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file") and j + 1 < n:
             j += 2
             continue
-        if st.startswith("-") and not st.startswith("--") and "c" in st[1:]:
-            if j + 1 < n:
-                return tokens[j + 1], None
-            return None, None
+        if st.startswith("-") and not st.startswith("--"):
+            flags = st[1:]
+            if "c" in flags:
+                if j + 1 < n:
+                    return tokens[j + 1], None, -1
+                return None, None, -1
+            if "s" in flags:
+                read_stdin = True
+            j += 1
+            continue
         if st.startswith(("-", "+")):
             j += 1
             continue
         break
+    if read_stdin:
+        return None, None, -1
     if j < n:
         cand = tokens[j].strip("\"'")
         if cand and cand != "-":
-            return None, cand
-    return None, None
+            return None, cand, j
+    return None, None, -1
+
+
+def _strip_unquoted_shell_comments(shell_src: str) -> str:
+    """Strip POSIX shell comments (`#...` at word start outside quotes) line by line."""
+    if "#" not in shell_src:
+        return shell_src
+    out: list[str] = []
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(shell_src)
+    while i < n:
+        ch = shell_src[i]
+        if esc:
+            out.append(ch)
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            out.append(ch)
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            out.append(ch)
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            out.append(ch)
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d and ch == "#" and (i == 0 or shell_src[i - 1] in " \t\r\n;|&()"):
+            while i < n and shell_src[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_piped_shell_payload(tokens: Sequence[str]) -> str | None:
+    """Extract literal shell text emitted by `echo`/`printf` when piped into a stdin subshell."""
+    if len(tokens) < 2:
+        return None
+    head = _norm_bin_name(tokens[0])
+    if head == "echo":
+        idx = 1
+        interpret_escapes = False
+        while idx < len(tokens):
+            t = tokens[idx]
+            if t.startswith("-") and len(t) > 1 and set(t[1:]) <= {"n", "e", "E"}:
+                if "e" in t[1:]:
+                    interpret_escapes = True
+                elif "E" in t[1:]:
+                    interpret_escapes = False
+                idx += 1
+                continue
+            break
+        if idx >= len(tokens):
+            return None
+        payload = " ".join(tokens[idx:])
+        if interpret_escapes:
+            payload = payload.replace("\\n", "\n").replace("\\t", "\t")
+        return payload
+    if head == "printf":
+        idx = 1
+        if idx < len(tokens) and tokens[idx] == "--":
+            idx += 1
+        if idx >= len(tokens):
+            return None
+        fmt = tokens[idx]
+        args = tokens[idx + 1 :]
+        payload = "\n".join(args) if args and "%s" in fmt else " ".join(tokens[idx:])
+        return payload.replace("\\n", "\n").replace("\\t", "\t")
+    return None
+
+
+def _wrap_propagated_entrypoints(
+    sub_eps: Sequence[SegmentEntrypoint],
+    *,
+    used_reserve_run: bool,
+    used_uv_run: bool,
+    force_non_exempt: bool = False,
+) -> list[SegmentEntrypoint]:
+    if not (used_reserve_run or used_uv_run or force_non_exempt):
+        return list(sub_eps)
+    return [
+        SegmentEntrypoint(
+            stage_text=sub_ep.stage_text,
+            head_binary=sub_ep.head_binary,
+            head_tokens=sub_ep.head_tokens,
+            script_entrypoint=sub_ep.script_entrypoint,
+            module_entrypoint=sub_ep.module_entrypoint,
+            is_excluded=sub_ep.is_excluded,
+            is_passive=sub_ep.is_passive,
+            is_governor_admin=sub_ep.is_governor_admin,
+            used_reserve_run=sub_ep.used_reserve_run or used_reserve_run,
+            used_uv_run=sub_ep.used_uv_run or used_uv_run,
+            is_inline_python=sub_ep.is_inline_python,
+            is_dry_run_exempt=False if force_non_exempt else sub_ep.is_dry_run_exempt,
+            is_fast_fail_exempt=False if force_non_exempt else sub_ep.is_fast_fail_exempt,
+        )
+        for sub_ep in sub_eps
+    ]
+
+
+def _extract_subshell_c_and_script(tokens: Sequence[str]) -> tuple[str | None, str | None]:
+    """Return `(inline_c_cmd, positional_script)` for `sh|bash|zsh ...` invocations."""
+    inline_c, script, _ = _parse_subshell_invocation(tokens)
+    return inline_c, script
 
 
 def _classify_stage_entrypoint(
@@ -1525,6 +2107,8 @@ def _classify_stage_entrypoint(
             is_passive=is_passive,
             used_reserve_run=used_reserve_run,
             used_uv_run=used_uv_run,
+            is_dry_run_exempt=_has_dry_run_exempt_flag(clean[1:]),
+            is_fast_fail_exempt=_has_fast_fail_exempt_flag(clean[1:]),
         )
 
     if _is_python_bin(clean[0]):
@@ -1559,10 +2143,13 @@ def _classify_stage_entrypoint(
             )
 
         mod: str | None = None
+        mod_arg_start = i + 2
         if tok == "-m" and i + 1 < len(clean):
             mod = clean[i + 1]
+            mod_arg_start = i + 2
         elif tok.startswith("-m") and len(tok) > 2:
             mod = tok[2:]
+            mod_arg_start = i + 1
         elif (
             tok.startswith("-")
             and not tok.startswith("--")
@@ -1571,9 +2158,12 @@ def _classify_stage_entrypoint(
             and i + 1 < len(clean)
         ):
             mod = clean[i + 1]
+            mod_arg_start = i + 2
         if mod is not None:
             mod_low = mod.lower()
             mod_top = mod_low.split(".", 1)[0]
+            mod_dry_run = _has_dry_run_exempt_flag(clean[mod_arg_start:])
+            mod_fast_fail = _has_fast_fail_exempt_flag(clean[mod_arg_start:])
             if mod_low in NON_HEAVY_PYTHON_MODULES or mod_top in NON_HEAVY_PYTHON_MODULES:
                 return SegmentEntrypoint(
                     stage_text=stage_text,
@@ -1582,6 +2172,8 @@ def _classify_stage_entrypoint(
                     is_excluded=True,
                     used_reserve_run=used_reserve_run,
                     used_uv_run=used_uv_run,
+                    is_dry_run_exempt=mod_dry_run,
+                    is_fast_fail_exempt=mod_fast_fail,
                 )
             return SegmentEntrypoint(
                 stage_text=stage_text,
@@ -1590,6 +2182,8 @@ def _classify_stage_entrypoint(
                 module_entrypoint=mod,
                 used_reserve_run=used_reserve_run,
                 used_uv_run=used_uv_run,
+                is_dry_run_exempt=mod_dry_run,
+                is_fast_fail_exempt=mod_fast_fail,
             )
 
         if tok in ("-V", "--version", "-h", "--help", "-"):
@@ -1599,12 +2193,15 @@ def _classify_stage_entrypoint(
                 head_tokens=(clean[0], tok),
                 used_reserve_run=used_reserve_run,
                 used_uv_run=used_uv_run,
+                is_dry_run_exempt=tok in ("-V", "--version", "-h", "--help"),
             )
 
         script_idx = i + 1 if tok == "--" else i
         if script_idx < len(clean) and clean[script_idx] != "-":
             script_tok = clean[script_idx]
             script_base = _norm_bin_name(script_tok)
+            script_dry_run = _has_dry_run_exempt_flag(clean[script_idx + 1 :])
+            script_fast_fail = _has_fast_fail_exempt_flag(clean[script_idx + 1 :])
             if script_base in NON_HEAVY_ENTRYPOINT_BINARIES:
                 return SegmentEntrypoint(
                     stage_text=stage_text,
@@ -1614,6 +2211,8 @@ def _classify_stage_entrypoint(
                     is_passive=script_base in PASSIVE_INSPECTION_BINARIES,
                     used_reserve_run=used_reserve_run,
                     used_uv_run=used_uv_run,
+                    is_dry_run_exempt=script_dry_run,
+                    is_fast_fail_exempt=script_fast_fail,
                 )
             return SegmentEntrypoint(
                 stage_text=stage_text,
@@ -1622,6 +2221,8 @@ def _classify_stage_entrypoint(
                 script_entrypoint=script_tok,
                 used_reserve_run=used_reserve_run,
                 used_uv_run=used_uv_run,
+                is_dry_run_exempt=script_dry_run,
+                is_fast_fail_exempt=script_fast_fail,
             )
         return SegmentEntrypoint(
             stage_text=stage_text,
@@ -1632,8 +2233,10 @@ def _classify_stage_entrypoint(
         )
 
     if head_norm in _SUBSHELL_BINS:
-        _, sub_script = _extract_subshell_c_and_script(inner)
+        _, sub_script, sub_idx = _parse_subshell_invocation(inner)
         if sub_script is not None:
+            sub_dry_run = _has_dry_run_exempt_flag(clean[sub_idx + 1 :]) if sub_idx >= 0 else False
+            sub_fast_fail = _has_fast_fail_exempt_flag(clean[sub_idx + 1 :]) if sub_idx >= 0 else False
             return SegmentEntrypoint(
                 stage_text=stage_text,
                 head_binary=head_norm,
@@ -1641,6 +2244,8 @@ def _classify_stage_entrypoint(
                 script_entrypoint=sub_script,
                 used_reserve_run=used_reserve_run,
                 used_uv_run=used_uv_run,
+                is_dry_run_exempt=sub_dry_run,
+                is_fast_fail_exempt=sub_fast_fail,
             )
         return SegmentEntrypoint(
             stage_text=stage_text,
@@ -1650,6 +2255,17 @@ def _classify_stage_entrypoint(
             used_uv_run=used_uv_run,
         )
 
+    if head_norm == "eval":
+        return SegmentEntrypoint(
+            stage_text=stage_text,
+            head_binary=head_norm,
+            head_tokens=(clean[0],),
+            script_entrypoint=clean[0],
+            used_reserve_run=used_reserve_run,
+            used_uv_run=used_uv_run,
+            is_dry_run_exempt=False,
+        )
+
     return SegmentEntrypoint(
         stage_text=stage_text,
         head_binary=head_norm,
@@ -1657,47 +2273,71 @@ def _classify_stage_entrypoint(
         script_entrypoint=clean[0],
         used_reserve_run=used_reserve_run,
         used_uv_run=used_uv_run,
+        is_dry_run_exempt=_has_dry_run_exempt_flag(clean[1:]),
+        is_fast_fail_exempt=_has_fast_fail_exempt_flag(clean[1:]),
     )
 
 
 def _extract_entrypoints_from_src(shell_src: str, *, _depth: int = 0) -> list[SegmentEntrypoint]:
     results: list[SegmentEntrypoint] = []
-    for segment in _split_shell_segments(shell_src):
+    clean_src = _strip_unquoted_shell_comments(shell_src)
+    for segment in _split_shell_segments(clean_src):
+        prev_piped_payload: str | None = None
         for raw_stage in _split_pipeline_stages(segment):
             stage = _strip_outer_grouping(raw_stage)
             if not stage or stage.lstrip().startswith("#"):
+                prev_piped_payload = None
                 continue
             raw_tokens = tokenize_shell_words(stage)
             toks = _strip_redirections(raw_tokens)
             inner, used_reserve_run, used_uv_run, is_command_lookup = _unwrap_execution_wrappers(toks)
             if not inner:
+                prev_piped_payload = None
                 continue
             head_norm = _norm_bin_name(inner[0])
+            if not is_command_lookup and head_norm == "eval" and _depth < 3:
+                eval_args = inner[2:] if len(inner) > 1 and inner[1].strip("\"'") == "--" else inner[1:]
+                if eval_args:
+                    eval_src, _ = strip_heredoc_bodies(" ".join(eval_args))
+                    eval_eps = _extract_entrypoints_from_src(eval_src, _depth=_depth + 1)
+                    if eval_eps:
+                        results.extend(
+                            _wrap_propagated_entrypoints(
+                                eval_eps,
+                                used_reserve_run=used_reserve_run,
+                                used_uv_run=used_uv_run,
+                            )
+                        )
+                        prev_piped_payload = None
+                        continue
             if not is_command_lookup and head_norm in _SUBSHELL_BINS and _depth < 3:
-                sub_cmd, _ = _extract_subshell_c_and_script(inner)
+                sub_cmd, sub_script = _extract_subshell_c_and_script(inner)
                 if sub_cmd is not None:
                     sub_src, _ = strip_heredoc_bodies(sub_cmd)
                     sub_eps = _extract_entrypoints_from_src(sub_src, _depth=_depth + 1)
-                    for sub_ep in sub_eps:
-                        if used_reserve_run or used_uv_run:
-                            results.append(
-                                SegmentEntrypoint(
-                                    stage_text=sub_ep.stage_text,
-                                    head_binary=sub_ep.head_binary,
-                                    head_tokens=sub_ep.head_tokens,
-                                    script_entrypoint=sub_ep.script_entrypoint,
-                                    module_entrypoint=sub_ep.module_entrypoint,
-                                    is_excluded=sub_ep.is_excluded,
-                                    is_passive=sub_ep.is_passive,
-                                    is_governor_admin=sub_ep.is_governor_admin,
-                                    used_reserve_run=sub_ep.used_reserve_run or used_reserve_run,
-                                    used_uv_run=sub_ep.used_uv_run or used_uv_run,
-                                    is_inline_python=sub_ep.is_inline_python,
-                                )
-                            )
-                        else:
-                            results.append(sub_ep)
+                    results.extend(
+                        _wrap_propagated_entrypoints(
+                            sub_eps,
+                            used_reserve_run=used_reserve_run,
+                            used_uv_run=used_uv_run,
+                        )
+                    )
+                    prev_piped_payload = None
                     continue
+                if sub_script is None and prev_piped_payload is not None:
+                    piped_src, _ = strip_heredoc_bodies(prev_piped_payload)
+                    piped_eps = _extract_entrypoints_from_src(piped_src, _depth=_depth + 1)
+                    if piped_eps:
+                        results.extend(
+                            _wrap_propagated_entrypoints(
+                                piped_eps,
+                                used_reserve_run=used_reserve_run,
+                                used_uv_run=used_uv_run,
+                                force_non_exempt=True,
+                            )
+                        )
+                        prev_piped_payload = None
+                        continue
             ep = _classify_stage_entrypoint(
                 stage,
                 inner,
@@ -1707,6 +2347,7 @@ def _extract_entrypoints_from_src(shell_src: str, *, _depth: int = 0) -> list[Se
             )
             if ep is not None:
                 results.append(ep)
+            prev_piped_payload = None if is_command_lookup else _extract_piped_shell_payload(inner)
     return results
 
 
@@ -1724,6 +2365,38 @@ def is_excluded_non_heavy_command(cmd: str) -> bool:
     if not entrypoints:
         return False
     return all(ep.is_excluded or ep.is_passive or ep.is_governor_admin for ep in entrypoints)
+
+
+def is_dry_run_exempt_command(cmd: str) -> bool:
+    """Return True when every non-excluded executed stage carries a dry-run, help, or check flag."""
+    entrypoints = extract_executed_entrypoints(cmd)
+    if not entrypoints:
+        return False
+    non_excluded = [
+        ep
+        for ep in entrypoints
+        if not (ep.is_excluded or ep.is_passive or ep.is_governor_admin)
+    ]
+    if not non_excluded:
+        return False
+    return all(ep.is_dry_run_exempt for ep in non_excluded)
+
+
+def is_fast_fail_exempt_command(cmd: str) -> bool:
+    """Return True when every non-excluded stage is dry-run or fast-fail exempt, with at least one fast-fail stage."""
+    entrypoints = extract_executed_entrypoints(cmd)
+    if not entrypoints:
+        return False
+    non_excluded = [
+        ep
+        for ep in entrypoints
+        if not (ep.is_excluded or ep.is_passive or ep.is_governor_admin)
+    ]
+    if not non_excluded:
+        return False
+    return any(ep.is_fast_fail_exempt for ep in non_excluded) and all(
+        ep.is_dry_run_exempt or ep.is_fast_fail_exempt for ep in non_excluded
+    )
 
 
 def is_python_command(shell_src: str) -> bool:
@@ -1895,6 +2568,748 @@ _RATCHET_RESET_DENY_REASON: str = (
     "`record-ratchet --status reset` without an explicit human [allow-ratchet] token in the "
     "user turn. Pause for human review or have the user run `record-ratchet --status reset` directly."
 )
+_RATCHET_WORKER_RESET_DENY_REASON: str = (
+    "Execution Governor [ratchet.self_override_denied]: Dispatched worker sessions may not invoke "
+    "`record-ratchet --status reset` even with inherited parent clearance. Have the root "
+    "coordinator reset the ratchet on disk."
+)
+
+
+def _clean_human_text(text: str) -> str:
+    if "<" in text:
+        text = _SYSTEM_MESSAGE_PREAMBLE_RE.sub("", text)
+        text = _SYSTEM_INJECTED_TAG_RE.sub("", text)
+    return text.strip()
+
+
+def _extract_human_text_from_blocks(blocks: Sequence[Any]) -> tuple[bool, str]:
+    if not blocks:
+        return False, ""
+
+    for blk in blocks:
+        if not isinstance(blk, Mapping):
+            continue
+        btype = str(blk.get("type") or "").strip().lower()
+        if btype in _NON_HUMAN_BLOCK_TYPES:
+            return False, ""
+        if any(k in blk and blk.get(k) is not None for k in _NON_HUMAN_BLOCK_KEYS):
+            return False, ""
+
+    texts: list[str] = []
+    saw_human_attachment = False
+    for blk in blocks:
+        if isinstance(blk, str):
+            cleaned = _clean_human_text(blk)
+            if cleaned:
+                texts.append(cleaned)
+            continue
+        if not isinstance(blk, Mapping):
+            continue
+        if blk.get("isMeta") is True or blk.get("is_meta") is True or blk.get("thought") is True:
+            continue
+        btype = str(blk.get("type") or "").strip().lower()
+        if btype:
+            if btype in ("text", "input_text"):
+                raw_txt = blk.get("text")
+                if isinstance(raw_txt, str):
+                    cleaned = _clean_human_text(raw_txt)
+                    if cleaned:
+                        texts.append(cleaned)
+            elif btype in ("image", "input_image", "document", "audio", "file"):
+                saw_human_attachment = True
+        else:
+            raw_txt = blk.get("text")
+            if isinstance(raw_txt, str):
+                cleaned = _clean_human_text(raw_txt)
+                if cleaned:
+                    texts.append(cleaned)
+            elif any(k in blk for k in ("inlineData", "inline_data", "fileData", "file_data")):
+                saw_human_attachment = True
+
+    if texts:
+        return True, "\n".join(texts)
+    if saw_human_attachment:
+        return True, ""
+    return False, ""
+
+
+def _extract_human_text_from_container(container: Mapping[str, Any]) -> tuple[bool, str]:
+    content = container.get("content")
+    if isinstance(content, list):
+        return _extract_human_text_from_blocks(content)
+    if isinstance(content, str) and content.strip():
+        cleaned = _clean_human_text(content)
+        return (True, cleaned) if cleaned else (False, "")
+
+    parts = container.get("parts")
+    if isinstance(parts, list):
+        return _extract_human_text_from_blocks(parts)
+
+    for key in ("text", "userInput", "user_input"):
+        val = container.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = _clean_human_text(val)
+            return (True, cleaned) if cleaned else (False, "")
+    return False, ""
+
+
+def _extract_human_prompt_from_row(row: Mapping[str, Any]) -> tuple[bool, str]:
+    if (
+        row.get("isMeta") is True
+        or row.get("is_meta") is True
+        or row.get("isCompactSummary") is True
+        or row.get("is_compact_summary") is True
+        or row.get("isSystem") is True
+        or row.get("is_system") is True
+        or row.get("isSidechain") is True
+        or row.get("is_sidechain") is True
+    ):
+        return False, ""
+
+    raw_source = row.get("source")
+    if isinstance(raw_source, str) and raw_source.strip().lower() in _NON_HUMAN_SOURCES:
+        return False, ""
+
+    if any(bool(row.get(k)) for k in _NON_HUMAN_ROW_KEYS):
+        return False, ""
+
+    raw_type = row.get("type")
+    rtype = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    raw_role = row.get("role")
+    role = raw_role.strip().lower() if isinstance(raw_role, str) else ""
+
+    msg = row.get("message")
+    msg_role = ""
+    if isinstance(msg, Mapping):
+        if (
+            msg.get("isMeta") is True
+            or msg.get("is_meta") is True
+            or msg.get("isSidechain") is True
+            or msg.get("is_sidechain") is True
+        ):
+            return False, ""
+        if any(bool(msg.get(k)) for k in _NON_HUMAN_ROW_KEYS):
+            return False, ""
+        raw_mr = msg.get("role")
+        if isinstance(raw_mr, str):
+            msg_role = raw_mr.strip().lower()
+
+    if rtype:
+        if rtype not in ("user", "user_input"):
+            return False, ""
+    elif role != "user" and msg_role != "user":
+        return False, ""
+
+    if (role and role != "user") or (msg_role and msg_role != "user"):
+        return False, ""
+
+    if isinstance(msg, Mapping):
+        return _extract_human_text_from_container(msg)
+    return _extract_human_text_from_container(row)
+
+
+def _blocks_have_assistant_tool_calls(blocks: Sequence[Any]) -> bool:
+    for blk in blocks:
+        if not isinstance(blk, Mapping):
+            continue
+        btype = str(blk.get("type") or "").strip().lower()
+        if btype in _ASSISTANT_TOOL_BLOCK_TYPES:
+            return True
+        if any(bool(blk.get(k)) for k in _ASSISTANT_TOOL_BLOCK_KEYS):
+            return True
+    return False
+
+
+def _container_has_assistant_tool_calls(container: Mapping[str, Any]) -> bool:
+    for key in _ASSISTANT_TOOL_ROW_LIST_KEYS:
+        val = container.get(key)
+        if isinstance(val, list) and len(val) > 0:
+            return True
+        if isinstance(val, Mapping) and len(val) > 0:
+            return True
+    for key in _ASSISTANT_TOOL_ROW_OBJ_KEYS:
+        if bool(container.get(key)):
+            return True
+    for key in ("stop_reason", "stopReason", "finish_reason", "finishReason"):
+        raw_sr = container.get(key)
+        if isinstance(raw_sr, str) and raw_sr.strip().lower() in (
+            "tool_use",
+            "tool_calls",
+            "function_call",
+        ):
+            return True
+    for key in ("content", "parts"):
+        blocks = container.get(key)
+        if isinstance(blocks, list) and _blocks_have_assistant_tool_calls(blocks):
+            return True
+    return False
+
+
+def _extract_assistant_text_from_blocks(blocks: Sequence[Any]) -> str:
+    texts: list[str] = []
+    for blk in blocks:
+        if isinstance(blk, str):
+            if blk.strip():
+                texts.append(blk.strip())
+            continue
+        if not isinstance(blk, Mapping):
+            continue
+        if blk.get("isMeta") is True or blk.get("is_meta") is True or blk.get("thought") is True:
+            continue
+        btype = str(blk.get("type") or "").strip().lower()
+        if btype in ("thinking", "redacted_thinking") or btype in _ASSISTANT_TOOL_BLOCK_TYPES:
+            continue
+        if btype and btype not in ("text", "output_text"):
+            continue
+        raw_txt = blk.get("text")
+        if isinstance(raw_txt, str) and raw_txt.strip():
+            texts.append(raw_txt.strip())
+    return "\n".join(texts)
+
+
+def _extract_assistant_text_from_container(container: Mapping[str, Any]) -> str:
+    resp = container.get("response")
+    if isinstance(resp, str) and resp.strip():
+        return resp.strip()
+    content = container.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        joined = _extract_assistant_text_from_blocks(content)
+        if joined:
+            return joined
+    parts = container.get("parts")
+    if isinstance(parts, list):
+        joined = _extract_assistant_text_from_blocks(parts)
+        if joined:
+            return joined
+    txt = container.get("text")
+    if isinstance(txt, str) and txt.strip():
+        return txt.strip()
+    return ""
+
+
+def _classify_assistant_row(row: Mapping[str, Any]) -> tuple[bool, bool, str]:
+    """Return `(is_assistant, has_tool_calls, assistant_text)` for a transcript row."""
+    if (
+        row.get("isMeta") is True
+        or row.get("is_meta") is True
+        or row.get("isCompactSummary") is True
+        or row.get("is_compact_summary") is True
+        or row.get("isSystem") is True
+        or row.get("is_system") is True
+    ):
+        return False, False, ""
+
+    raw_type = row.get("type")
+    rtype = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    raw_role = row.get("role")
+    role = raw_role.strip().lower() if isinstance(raw_role, str) else ""
+    msg = row.get("message")
+    msg_role = ""
+    if isinstance(msg, Mapping):
+        if msg.get("isMeta") is True or msg.get("is_meta") is True:
+            return False, False, ""
+        raw_mr = msg.get("role")
+        if isinstance(raw_mr, str):
+            msg_role = raw_mr.strip().lower()
+
+    if rtype in ("user", "user_input", "system", "system_message", "generic"):
+        return False, False, ""
+    if role == "user" or msg_role == "user":
+        return False, False, ""
+
+    is_asst = rtype in ("planner_response", "assistant", "gemini", "model") or (
+        not rtype
+        and (
+            role in ("assistant", "model", "gemini")
+            or msg_role in ("assistant", "model", "gemini")
+        )
+    )
+    if not is_asst:
+        return False, False, ""
+
+    has_tc = _container_has_assistant_tool_calls(row) or (
+        isinstance(msg, Mapping) and _container_has_assistant_tool_calls(msg)
+    )
+    asst_text = ""
+    if isinstance(row.get("response"), str) and str(row.get("response")).strip():
+        asst_text = str(row.get("response")).strip()
+    elif isinstance(msg, Mapping):
+        asst_text = _extract_assistant_text_from_container(msg)
+    if not asst_text:
+        asst_text = _extract_assistant_text_from_container(row)
+    return True, has_tc, asst_text
+
+
+def _scan_reversed_rows_for_turn_context(rows_reversed: Iterator[Any]) -> TurnContext:
+    saw_human = False
+    latest_human_text = ""
+    human_texts_rev: list[str] = []
+    preceding_assistant = ""
+    assistant_burst_has_tool_call = False
+    ends_with_assistant_stop = False
+    trailing_assistant_stop = ""
+    trailing_burst_has_tool_call = False
+
+    for row in rows_reversed:
+        if not isinstance(row, Mapping):
+            continue
+        is_human, prompt_text = _extract_human_prompt_from_row(row)
+        if is_human:
+            if not saw_human:
+                saw_human = True
+                latest_human_text = prompt_text
+            assistant_burst_has_tool_call = False
+            if prompt_text:
+                human_texts_rev.append(prompt_text)
+            continue
+
+        is_asst, has_tc, asst_text = _classify_assistant_row(row)
+        if not is_asst:
+            continue
+
+        if not saw_human:
+            if has_tc:
+                trailing_burst_has_tool_call = True
+            elif asst_text and not trailing_burst_has_tool_call and not trailing_assistant_stop:
+                ends_with_assistant_stop = True
+                trailing_assistant_stop = asst_text
+            continue
+
+        if has_tc:
+            assistant_burst_has_tool_call = True
+            continue
+        if assistant_burst_has_tool_call:
+            continue
+        if not asst_text:
+            continue
+        preceding_assistant = asst_text
+        break
+
+    user_input = "\n".join(reversed(human_texts_rev)) if human_texts_rev else ""
+    return TurnContext(
+        user_input=user_input,
+        preceding_assistant=preceding_assistant,
+        has_human_rows=saw_human,
+        latest_human_text=latest_human_text,
+        ends_with_assistant_stop=ends_with_assistant_stop,
+        trailing_assistant_stop=trailing_assistant_stop,
+    )
+
+
+def _iter_jsonl_rows_reversed(lines: Sequence[str]) -> Iterator[Any]:
+    for line in reversed(lines):
+        if not line.startswith("{"):
+            continue
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(row, Mapping):
+            yield row
+
+
+def turn_context_from_transcript(
+    transcript_path: str,
+    *,
+    max_bytes: int = _USER_INPUT_TAIL_BYTES,
+) -> TurnContext:
+    """Extract active multi-message human turn window and preceding assistant response."""
+    if not transcript_path or max_bytes <= 0:
+        return TurnContext()
+    try:
+        tpath = Path(transcript_path).expanduser()
+        if not tpath.is_file():
+            return TurnContext()
+        size = tpath.stat().st_size
+        if size <= 0:
+            return TurnContext()
+        truncated = size > max_bytes
+        with tpath.open("rb") as fh:
+            if truncated:
+                head_first = fh.readline(128).lstrip(b"\xef\xbb\xbf").strip()
+                if head_first in (b"{", b"["):
+                    return TurnContext()
+                fh.seek(size - max_bytes)
+                raw = fh.read(max_bytes)
+            else:
+                raw = fh.read()
+    except OSError:
+        return TurnContext()
+
+    if not truncated:
+        text = raw.decode("utf-8", errors="ignore").lstrip("\ufeff")
+        stripped = text.strip()
+        if not stripped:
+            return TurnContext()
+        if stripped[0] in ("{", "["):
+            try:
+                parsed: Any = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                messages = parsed.get("messages")
+                if isinstance(messages, list):
+                    return _scan_reversed_rows_for_turn_context(reversed(messages))
+                return _scan_reversed_rows_for_turn_context(iter((parsed,)))
+            if isinstance(parsed, list):
+                return _scan_reversed_rows_for_turn_context(reversed(parsed))
+        lines = text.splitlines()
+        first_nonempty = next((ln.strip() for ln in lines if ln.strip()), "")
+        if first_nonempty in ("{", "["):
+            return TurnContext()
+    else:
+        nl = raw.find(b"\n")
+        if nl == -1:
+            return TurnContext()
+        lines = raw[nl + 1 :].decode("utf-8", errors="ignore").splitlines()
+
+    return _scan_reversed_rows_for_turn_context(_iter_jsonl_rows_reversed(lines))
+
+
+def _strip_ratchet_code_spans(text: str) -> str:
+    if "`" not in text and "~" not in text:
+        return text
+    no_fenced = _RATCHET_FENCED_CODE_RE.sub(" ", text)
+    return _INLINE_CODE_RE.sub(" ", no_fenced)
+
+
+def _is_negated_ratchet_clearance(cleaned_text: str, match_start: int) -> bool:
+    window = cleaned_text[max(0, match_start - 48) : match_start]
+    for sep in (".", "!", "?", ";", "\n", ",", ":", "(", "["):
+        idx = window.rfind(sep)
+        if idx != -1:
+            window = window[idx + 1 :]
+    return _RATCHET_NEGATION_RE.search(window) is not None
+
+
+def assistant_cited_ratchet_block(assistant_text: str) -> bool:
+    """Return True when `assistant_text` cites a ratchet stall, trial budget, or reset command."""
+    if not assistant_text or not assistant_text.strip():
+        return False
+    low = assistant_text.lower()
+    if (
+        "ratchet.stall_human_review_required" in low
+        or "ratchet.trial_budget_human_review_required" in low
+    ):
+        return True
+    return _RATCHET_ASSISTANT_RESET_CMD_RE.search(low) is not None
+
+
+def has_human_ratchet_clearance(
+    user_input: str,
+    *,
+    preceding_assistant: str = "",
+) -> bool:
+    """Return True when genuine human text grants ratchet clearance outside code spans and negation."""
+    if not user_input or not user_input.strip():
+        return False
+    cleaned_human = _clean_human_text(user_input)
+    if not cleaned_human:
+        return False
+    cleaned = _strip_ratchet_code_spans(cleaned_human)
+    if not cleaned.strip():
+        return False
+
+    for match in _RATCHET_LITERAL_TOKEN_RE.finditer(cleaned):
+        if not _is_negated_ratchet_clearance(cleaned, match.start()):
+            return True
+
+    for match in _RATCHET_DIRECT_PHRASE_RE.finditer(cleaned):
+        if not _is_negated_ratchet_clearance(cleaned, match.start()):
+            return True
+
+    if assistant_cited_ratchet_block(preceding_assistant):
+        for match in _RATCHET_CONTEXTUAL_REPLY_RE.finditer(cleaned):
+            if not _is_negated_ratchet_clearance(cleaned, match.start()):
+                return True
+
+    return False
+
+
+def _extract_parent_id_from_system_row(row: Mapping[str, Any]) -> str | None:
+    raw_sender = row.get("sender")
+    if isinstance(raw_sender, str) and raw_sender.strip():
+        cand = raw_sender.strip()
+        if cand.lower() != "system":
+            return cand if _PARENT_CONV_ID_RE.fullmatch(cand) is not None else None
+
+    text = _extract_row_text(dict(row))
+    if not text:
+        return None
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        low_s = s.lower()
+        idx_content = s.find("content=")
+        if idx_content != -1:
+            header_part = s[:idx_content]
+            for match in _SENDER_HEADER_TOKEN_RE.finditer(header_part):
+                cand = match.group(1).strip()
+                if cand.lower() == "system":
+                    continue
+                return cand if _PARENT_CONV_ID_RE.fullmatch(cand) is not None else None
+            break
+        is_envelope_line = low_s.startswith(
+            (
+                "<system_message>",
+                "</system_message>",
+                "[message]",
+                "sender=",
+                "the following is a <system_message>",
+            )
+        )
+        if not is_envelope_line:
+            break
+        for match in _SENDER_HEADER_TOKEN_RE.finditer(s):
+            cand = match.group(1).strip()
+            if cand.lower() == "system":
+                continue
+            return cand if _PARENT_CONV_ID_RE.fullmatch(cand) is not None else None
+    return None
+
+
+def _inspect_transcript_worker_lineage(tpath: Path) -> tuple[bool, str | None]:
+    """Return `(is_worker, parent_conversation_id)` by scanning initial transcript rows."""
+    try:
+        if not tpath.is_file():
+            return False, None
+        rows: list[Mapping[str, Any]] = []
+        read_bytes = 0
+        with tpath.open("rb") as fh:
+            while len(rows) < 12 and read_bytes < _WORKER_HEAD_MAX_BYTES:
+                raw_line = fh.readline(_WORKER_HEAD_MAX_BYTES - read_bytes)
+                if not raw_line:
+                    break
+                read_bytes += len(raw_line)
+                line = raw_line.decode("utf-8", errors="ignore").lstrip("\ufeff").strip()
+                if not line:
+                    continue
+                if not rows and line in ("{", "["):
+                    return False, None
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    if not rows:
+                        return False, None
+                    continue
+                if isinstance(parsed, Mapping):
+                    rows.append(parsed)
+    except OSError:
+        return False, None
+
+    if not rows:
+        return False, None
+
+    first_row = rows[0]
+    rtype0 = str(first_row.get("type") or "").strip()
+    source0 = str(first_row.get("source") or "").strip()
+    is_sidechain0 = first_row.get("isSidechain") is True or first_row.get("is_sidechain") is True
+    text0 = _extract_row_text(dict(first_row))
+
+    if rtype0 == "USER_INPUT" or source0 == "USER_EXPLICIT":
+        return False, None
+    if rtype0.lower() == "user" and not is_sidechain0 and "<swarm_worker>" not in text0:
+        return False, None
+
+    is_worker = (
+        rtype0 == "SYSTEM_MESSAGE"
+        or source0 == "SYSTEM"
+        or is_sidechain0
+        or "<swarm_worker>" in text0
+    )
+    if not is_worker:
+        return False, None
+
+    for row in rows:
+        rtype = str(row.get("type") or "").strip()
+        source = str(row.get("source") or "").strip()
+        rtype_low = rtype.lower()
+        if rtype_low in ("planner_response", "assistant", "gemini", "model", "user_input"):
+            break
+        if rtype == "SYSTEM_MESSAGE" or source == "SYSTEM":
+            parent_id = _extract_parent_id_from_system_row(row)
+            if parent_id is not None:
+                return True, parent_id
+    return True, None
+
+
+def _resolve_parent_transcript_path(transcript_path: Path, parent_id: str) -> Path | None:
+    if _PARENT_CONV_ID_RE.fullmatch(parent_id) is None:
+        return None
+    try:
+        resolved = transcript_path.expanduser().resolve()
+    except OSError:
+        return None
+
+    candidate_roots: list[Path] = []
+    if (
+        len(resolved.parents) >= 4
+        and resolved.parent.name == "logs"
+        and resolved.parents[1].name == ".system_generated"
+    ):
+        candidate_roots.append(resolved.parents[3])
+    if len(resolved.parents) >= 3:
+        cand_p2 = resolved.parents[2]
+        if cand_p2 not in candidate_roots:
+            candidate_roots.append(cand_p2)
+
+    brain_env = (
+        os.environ.get("GOVERNOR_BRAIN_DIR")
+        or os.environ.get("EUTECTIC_BRAIN_DIR")
+        or os.environ.get("MODEL_ROUTER_BRAIN_DIR")
+        or ""
+    ).strip()
+    if brain_env:
+        env_root = Path(brain_env).expanduser()
+        if env_root not in candidate_roots:
+            candidate_roots.append(env_root)
+
+    home_brain = Path.home() / ".gemini" / "antigravity" / "brain"
+    if home_brain not in candidate_roots:
+        candidate_roots.append(home_brain)
+
+    for root_dir in candidate_roots:
+        logs_dir = root_dir / parent_id / ".system_generated" / "logs"
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = logs_dir / fname
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _parent_chain_has_ratchet_clearance(
+    start_transcript: Path,
+    initial_parent_id: str,
+    *,
+    max_hops: int = _MAX_PARENT_CLEARANCE_HOPS,
+) -> bool:
+    try:
+        visited: set[Path] = {start_transcript.expanduser().resolve()}
+    except OSError:
+        visited = set()
+
+    current_path = start_transcript
+    next_parent_id: str | None = initial_parent_id
+    for _hop in range(max_hops):
+        if not next_parent_id:
+            return False
+        parent_path = _resolve_parent_transcript_path(current_path, next_parent_id)
+        if parent_path is None:
+            return False
+        try:
+            parent_resolved = parent_path.resolve()
+        except OSError:
+            return False
+        if parent_resolved in visited:
+            return False
+        visited.add(parent_resolved)
+
+        parent_ctx = turn_context_from_transcript(str(parent_path))
+        if parent_ctx.has_human_rows:
+            return has_human_ratchet_clearance(
+                parent_ctx.user_input,
+                preceding_assistant=parent_ctx.preceding_assistant,
+            )
+
+        parent_is_worker, grandparent_id = _inspect_transcript_worker_lineage(parent_path)
+        if not parent_is_worker or not grandparent_id:
+            return False
+        current_path = parent_path
+        next_parent_id = grandparent_id
+
+    return False
+
+
+def combine_turn_window(
+    direct_user_input: str,
+    ctx: TurnContext,
+    *,
+    clean_direct: bool = False,
+) -> tuple[str, str]:
+    """Combine live direct user input with transcript turn context without bleeding across Stop boundaries."""
+    eff_direct = _clean_human_text(direct_user_input) if (clean_direct and direct_user_input) else direct_user_input.strip()
+    if eff_direct:
+        if ctx.ends_with_assistant_stop:
+            return eff_direct, ctx.trailing_assistant_stop
+        if ctx.has_human_rows:
+            if eff_direct == ctx.latest_human_text.strip():
+                return ctx.user_input, ctx.preceding_assistant
+            combined = f"{ctx.user_input}\n{eff_direct}" if ctx.user_input else eff_direct
+            return combined, ctx.preceding_assistant
+        return eff_direct, ctx.trailing_assistant_stop or ctx.preceding_assistant
+    return ctx.user_input, ctx.preceding_assistant
+
+
+def resolve_ratchet_clearance(
+    *,
+    direct_user_input: str = "",
+    transcript_path: str = "",
+    preceding_assistant: str = "",
+    turn_context: TurnContext | None = None,
+) -> RatchetClearance:
+    """Resolve whether the active turn carries verified human ratchet clearance (including worker inheritance)."""
+    tpath: Path | None = None
+    if transcript_path:
+        cand = Path(transcript_path).expanduser()
+        try:
+            if cand.is_file():
+                tpath = cand
+        except OSError:
+            tpath = None
+
+    if tpath is not None:
+        is_worker, parent_id = _inspect_transcript_worker_lineage(tpath)
+        ctx = turn_context if turn_context is not None else turn_context_from_transcript(str(tpath))
+        if is_worker:
+            if ctx.has_human_rows and has_human_ratchet_clearance(
+                ctx.user_input,
+                preceding_assistant=ctx.preceding_assistant,
+            ):
+                return RatchetClearance(
+                    authorized=True,
+                    is_worker=True,
+                    inherited_from_parent=False,
+                )
+            if parent_id is not None and _parent_chain_has_ratchet_clearance(tpath, parent_id):
+                return RatchetClearance(
+                    authorized=True,
+                    is_worker=True,
+                    inherited_from_parent=True,
+                )
+            return RatchetClearance(
+                authorized=False,
+                is_worker=True,
+                inherited_from_parent=False,
+            )
+
+        eff_input, eff_asst = combine_turn_window(direct_user_input, ctx, clean_direct=True)
+        if not eff_asst and preceding_assistant:
+            eff_asst = preceding_assistant
+        ok = has_human_ratchet_clearance(eff_input, preceding_assistant=eff_asst)
+        return RatchetClearance(
+            authorized=ok,
+            is_worker=False,
+            inherited_from_parent=False,
+        )
+
+    ok = has_human_ratchet_clearance(
+        direct_user_input,
+        preceding_assistant=preceding_assistant,
+    )
+    return RatchetClearance(
+        authorized=ok,
+        is_worker=False,
+        inherited_from_parent=False,
+    )
 
 
 def _inspect_ratchet_override_tokens(
@@ -1902,6 +3317,7 @@ def _inspect_ratchet_override_tokens(
     *,
     platform_override: str,
     depth: int,
+    allow_run_override: bool = False,
 ) -> str | None:
     i = 0
     n = len(tokens)
@@ -1910,10 +3326,13 @@ def _inspect_ratchet_override_tokens(
         if not tok or tok.startswith("#"):
             return None
         if _is_ratchet_env_assignment(tok):
-            return _RATCHET_ENV_DENY_REASON
+            if not allow_run_override:
+                return _RATCHET_ENV_DENY_REASON
+            i += 1
+            continue
         low_tok = tok.lower()
         if low_tok.startswith("$env:execution_governor_allow_ratchet="):
-            if _is_truthy_ratchet_env_value(tok.split("=", 1)[1]):
+            if not allow_run_override and _is_truthy_ratchet_env_value(tok.split("=", 1)[1]):
                 return _RATCHET_ENV_DENY_REASON
             i += 1
             continue
@@ -1922,7 +3341,7 @@ def _inspect_ratchet_override_tokens(
             and i + 2 < n
             and tokens[i + 1].strip("\"'") == "="
         ):
-            if _is_truthy_ratchet_env_value(tokens[i + 2]):
+            if not allow_run_override and _is_truthy_ratchet_env_value(tokens[i + 2]):
                 return _RATCHET_ENV_DENY_REASON
             i += 3
             continue
@@ -1930,18 +3349,20 @@ def _inspect_ratchet_override_tokens(
             i += 1
             continue
         if tok in _SHELL_DECLARATION_BUILTINS:
-            for decl_tok in tokens[i + 1 :]:
-                clean_decl = decl_tok.strip("\"'")
-                if clean_decl.startswith("#"):
-                    break
-                if clean_decl.startswith(("-", "+")):
-                    continue
-                if _is_ratchet_env_assignment(clean_decl):
-                    return _RATCHET_ENV_DENY_REASON
+            if not allow_run_override:
+                for decl_tok in tokens[i + 1 :]:
+                    clean_decl = decl_tok.strip("\"'")
+                    if clean_decl.startswith("#"):
+                        break
+                    if clean_decl.startswith(("-", "+")):
+                        continue
+                    if _is_ratchet_env_assignment(clean_decl):
+                        return _RATCHET_ENV_DENY_REASON
             return None
         if tok == "setenv":
             if (
-                i + 2 < n
+                not allow_run_override
+                and i + 2 < n
                 and tokens[i + 1].strip("\"'") == _RATCHET_ENV_VAR
                 and _is_truthy_ratchet_env_value(tokens[i + 2])
             ):
@@ -1968,6 +3389,7 @@ def _inspect_ratchet_override_tokens(
                             tokens[i + 1],
                             platform_override=platform_override,
                             depth=depth + 1,
+                            allow_run_override=allow_run_override,
                         )
                         if sub_reason is not None:
                             return sub_reason
@@ -1979,6 +3401,7 @@ def _inspect_ratchet_override_tokens(
                             etok.split("=", 1)[1],
                             platform_override=platform_override,
                             depth=depth + 1,
+                            allow_run_override=allow_run_override,
                         )
                         if sub_reason is not None:
                             return sub_reason
@@ -1990,6 +3413,7 @@ def _inspect_ratchet_override_tokens(
                             etok[2:],
                             platform_override=platform_override,
                             depth=depth + 1,
+                            allow_run_override=allow_run_override,
                         )
                         if sub_reason is not None:
                             return sub_reason
@@ -1999,7 +3423,10 @@ def _inspect_ratchet_override_tokens(
                     i += 1
                     continue
                 if _is_ratchet_env_assignment(etok):
-                    return _RATCHET_ENV_DENY_REASON
+                    if not allow_run_override:
+                        return _RATCHET_ENV_DENY_REASON
+                    i += 1
+                    continue
                 if _ENV_ASSIGN_RE.match(etok):
                     i += 1
                     continue
@@ -2081,6 +3508,7 @@ def _inspect_ratchet_override_tokens(
             " ".join(cmd_toks[1:]),
             platform_override=platform_override,
             depth=depth + 1,
+            allow_run_override=allow_run_override,
         )
     if cmd_base_norm in _SUBSHELL_BINS and depth < 4:
         j = 1
@@ -2097,6 +3525,7 @@ def _inspect_ratchet_override_tokens(
                         cmd_toks[j + 1],
                         platform_override=platform_override,
                         depth=depth + 1,
+                        allow_run_override=allow_run_override,
                     )
                     if sub_reason is not None:
                         return sub_reason
@@ -2108,29 +3537,32 @@ def _inspect_ratchet_override_tokens(
     extracted = _extract_reserve_run_args(cmd_toks)
     if extracted is not None:
         reserve_opts, child_toks = extracted
-        for opt in reserve_opts:
-            clean_opt = opt.strip("\"'")
-            if clean_opt == "--allow-ratchet" or clean_opt.startswith("--allow-ratchet="):
-                return _RATCHET_FLAG_DENY_REASON
+        if not allow_run_override:
+            for opt in reserve_opts:
+                clean_opt = opt.strip("\"'")
+                if clean_opt == "--allow-ratchet" or clean_opt.startswith("--allow-ratchet="):
+                    return _RATCHET_FLAG_DENY_REASON
         if child_toks and depth < 4:
             return _inspect_ratchet_override_tokens(
                 child_toks,
                 platform_override=platform_override,
                 depth=depth + 1,
+                allow_run_override=allow_run_override,
             )
 
     ratchet_opts = _extract_record_ratchet_args(cmd_toks)
     if ratchet_opts is not None:
+        reset_reason = _RATCHET_WORKER_RESET_DENY_REASON if allow_run_override else _RATCHET_RESET_DENY_REASON
         k = 0
         while k < len(ratchet_opts):
             opt = ratchet_opts[k].strip("\"'")
             if opt == "--status" and k + 1 < len(ratchet_opts):
                 if ratchet_opts[k + 1].strip("\"'").lower() == "reset":
-                    return _RATCHET_RESET_DENY_REASON
+                    return reset_reason
                 k += 2
                 continue
             if opt.startswith("--status=") and opt.split("=", 1)[1].strip("\"'").lower() == "reset":
-                return _RATCHET_RESET_DENY_REASON
+                return reset_reason
             k += 1
 
     return None
@@ -2141,6 +3573,7 @@ def _find_ratchet_self_override_reason(
     *,
     platform_override: str = "",
     depth: int = 0,
+    allow_run_override: bool = False,
 ) -> str | None:
     if not shell_src.strip():
         return None
@@ -2155,6 +3588,7 @@ def _find_ratchet_self_override_reason(
             tokens,
             platform_override=platform_override,
             depth=depth,
+            allow_run_override=allow_run_override,
         )
         if reason is not None:
             return reason
@@ -2166,10 +3600,12 @@ def check_ratchet_self_override(
     last_user_input: str = "",
     *,
     platform_override: str = "",
+    preceding_assistant: str = "",
+    transcript_path: str = "",
+    ratchet_authorized: bool | None = None,
+    is_worker: bool | None = None,
 ) -> str | None:
-    """Deny agent shell commands that self-supply ratchet overrides without human `[allow-ratchet]`."""
-    if "[allow-ratchet]" in last_user_input.lower():
-        return None
+    """Deny agent shell commands that self-supply ratchet overrides without verified human clearance."""
     if not cmd.strip():
         return None
     low_cmd = cmd.lower()
@@ -2178,7 +3614,26 @@ def check_ratchet_self_override(
     shell_src, _ = strip_heredoc_bodies(cmd)
     if not shell_src.strip():
         return None
-    return _find_ratchet_self_override_reason(shell_src, platform_override=platform_override)
+
+    if ratchet_authorized is None:
+        clearance = resolve_ratchet_clearance(
+            direct_user_input=last_user_input,
+            transcript_path=transcript_path,
+            preceding_assistant=preceding_assistant,
+        )
+        authorized = clearance.authorized
+        eff_is_worker = clearance.is_worker if is_worker is None else is_worker
+    else:
+        authorized = ratchet_authorized
+        eff_is_worker = bool(is_worker)
+
+    if authorized and not eff_is_worker:
+        return None
+    return _find_ratchet_self_override_reason(
+        shell_src,
+        platform_override=platform_override,
+        allow_run_override=authorized and eff_is_worker,
+    )
 
 
 def check_unleased_heavy_command(
@@ -2210,7 +3665,7 @@ def check_unleased_heavy_command(
         eps = extract_executed_entrypoints(seg)
         heavy_eps = [ep for ep in eps if matches_heavy_command(ep.stage_text, cfg)]
         if heavy_eps:
-            if any(not ep.used_reserve_run for ep in heavy_eps):
+            if any(not ep.used_reserve_run and not ep.is_dry_run_exempt for ep in heavy_eps):
                 return deny_reason
         elif not _segment_uses_lease_wrapper(seg):
             return deny_reason
@@ -2231,6 +3686,10 @@ def check_unredirected_heavy_stdout(cmd: str, cfg: HarnessConfig) -> str | None:
     heavy_segments = [seg for seg in segments if matches_heavy_command(seg, cfg)]
     target_segments = heavy_segments if heavy_segments else ([shell_src] if shell_src.strip() else [])
     for seg in target_segments:
+        eps = extract_executed_entrypoints(seg)
+        heavy_eps = [ep for ep in eps if matches_heavy_command(ep.stage_text, cfg)]
+        if heavy_eps and all(ep.is_dry_run_exempt for ep in heavy_eps):
+            continue
         if not _segment_has_stdout_redirect_or_quiet(seg):
             return (
                 "Execution Governor [heavy_cmd.unredirected_stdout]: Heavy command lacks "
@@ -2530,6 +3989,10 @@ def _extract_row_text(row: dict[str, Any]) -> str:
     content = row.get("content")
     if isinstance(content, str):
         return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+        )
     msg = row.get("message")
     if isinstance(msg, dict):
         mc = msg.get("content")
@@ -2620,17 +4083,160 @@ def _scan_board_ts_from_lines(lines: Sequence[str]) -> float | None:
     return board_ts
 
 
+def _extract_leading_role_from_line(line: str) -> str | None:
+    m = _LEADING_HEADER_PREFIX_RE.match(line)
+    if m is None:
+        return None
+    tags = [m_tag.group(1).lower() for m_tag in _WORKER_ROLE_TAG_RE.finditer(m.group(0))]
+    if not tags:
+        return None
+    for tag in tags:
+        if tag not in _SOLO_LOOP_EXEMPT_ROLES:
+            return tag
+    return tags[0]
+
+
+def _extract_worker_role_tag(text: str, *, leading_only: bool = True) -> str | None:
+    """Parse a worker role tag strictly from leading header lines (never arbitrary prose)."""
+    del leading_only
+    if not text:
+        return None
+    cleaned = _INLINE_CODE_RE.sub("<code/>", _FENCED_CODE_RE.sub("<code/>", text))
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        role = _extract_leading_role_from_line(line)
+        if role is not None:
+            return role
+        assign_match = _SWARM_ASSIGNMENT_PREFIX_RE.match(line)
+        if assign_match is not None:
+            rest = line[assign_match.end() :].strip()
+            if not rest:
+                continue
+            return _extract_leading_role_from_line(rest)
+        if _SWARM_ENVELOPE_LINE_RE.match(line) is not None:
+            continue
+        break
+    return None
+
+
+def _is_envelope_only_text(text: str) -> bool:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _SWARM_ENVELOPE_LINE_RE.match(line) is None:
+            return False
+    return True
+
+
+def _scan_role_from_lines(lines: Sequence[str], *, first_only: bool = True) -> tuple[str | None, bool]:
+    """Return `(resolved_role, saw_birth_assignment)` from JSONL transcript lines."""
+    found: str | None = None
+    saw_birth_assignment = False
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("type") or "")
+        role = str(row.get("role") or "")
+        if rtype in ("PLANNER_RESPONSE", "assistant") or role == "assistant":
+            if first_only:
+                break
+            continue
+        if not (rtype in ("USER_INPUT", "SYSTEM_MESSAGE", "user") or role == "user"):
+            continue
+        txt = _extract_row_text(row)
+        is_bg = ("Task id " in txt and "finished with result" in txt) or ("background task" in txt.lower())
+        if is_bg:
+            continue
+        if txt.strip() and not _is_envelope_only_text(txt):
+            saw_birth_assignment = True
+        tag = _extract_worker_role_tag(txt)
+        if tag is not None:
+            if tag not in _SOLO_LOOP_EXEMPT_ROLES:
+                if first_only:
+                    return tag, True
+                found = tag
+            elif found is None or (not first_only and found in _SOLO_LOOP_EXEMPT_ROLES):
+                found = tag
+    return found, saw_birth_assignment
+
+
+def _extract_role_from_lines(lines: Sequence[str], *, first_only: bool = True) -> str | None:
+    role, _ = _scan_role_from_lines(lines, first_only=first_only)
+    return role
+
+
+def _detect_worker_role(head_text: str, tail_text: str, last_user_input: str) -> str | None:
+    head_role, saw_birth_assignment = _scan_role_from_lines(head_text.splitlines(), first_only=True)
+    if head_role is not None:
+        return head_role
+    if saw_birth_assignment:
+        return None
+    input_role = _extract_worker_role_tag(last_user_input)
+    if input_role is not None:
+        return input_role
+    return _extract_role_from_lines(tail_text.splitlines(), first_only=True)
+
+
+def _has_non_exempt_heavy_stage(cmd: str, cfg: HarnessConfig) -> bool:
+    from execution_governor.preflight import matches_heavy_command
+
+    if not matches_heavy_command(cmd, cfg):
+        return False
+    eps = extract_executed_entrypoints(cmd)
+    if not eps:
+        return True
+    heavy_eps = [ep for ep in eps if matches_heavy_command(ep.stage_text, cfg)]
+    if not heavy_eps:
+        return True
+    return any(not ep.is_dry_run_exempt for ep in heavy_eps)
+
+
+def _is_inline_python_eval_loop(cmd: str) -> bool:
+    shell_src, heredoc_lines = strip_heredoc_bodies(cmd)
+    if not is_python_command(shell_src):
+        return False
+    eps = extract_executed_entrypoints(cmd)
+    is_inline = any(ep.is_inline_python for ep in eps) or any(line.strip() for line in heredoc_lines)
+    if not is_inline:
+        is_inline = re.search(r"(?:\s-c\b|<<)", shell_src) is not None
+    if not is_inline:
+        return False
+    return bool(_EVAL_CALL_RE.search(cmd) or _FOR_LOOP_RE.search(cmd))
+
+
+def _is_builder_counted_probe(cmd: str, cfg: HarnessConfig) -> bool:
+    if _is_verification_cmd(cmd):
+        return False
+    if _has_non_exempt_heavy_stage(cmd, cfg):
+        return True
+    return _is_inline_python_eval_loop(cmd)
+
+
 def check_solo_loop_breaker(
     cmd: str,
     transcript_path: str,
     cfg: HarnessConfig,
     now_dt: dt.datetime,
+    last_user_input: str = "",
 ) -> str | None:
     """Break runaway worker probe loops with no file edits or board syncs across Antigravity/Claude Code."""
     if not transcript_path:
         return None
+    if _is_verification_cmd(cmd):
+        return None
     shell_src, _ = strip_heredoc_bodies(cmd)
-    if not is_python_command(shell_src) or _is_verification_cmd(cmd):
+    cmd_is_python = is_python_command(shell_src)
+    if not cmd_is_python and not _has_non_exempt_heavy_stage(cmd, cfg):
         return None
 
     tpath = Path(transcript_path).expanduser()
@@ -2683,6 +4289,19 @@ def check_solo_loop_breaker(
     if not (is_known_worker or _SWARM_MARKER_RE.search(head_text) or _SWARM_MARKER_RE.search(tail_text)):
         return None
 
+    worker_role = _detect_worker_role(head_text, tail_text, last_user_input)
+    if worker_role in _SOLO_LOOP_EXEMPT_ROLES:
+        return None
+
+    builder_workload_mode = worker_role is not None and (
+        worker_role.startswith(("builder", "dyad-", "dyad_")) or worker_role == "dyad"
+    )
+    if builder_workload_mode:
+        if not _is_builder_counted_probe(cmd, cfg):
+            return None
+    elif not cmd_is_python:
+        return None
+
     board_ts: float | None = _scan_board_ts_from_lines(head_text.splitlines()) if is_truncated else None
     probes_since_board = 0
     unedited_probes = 0
@@ -2723,8 +4342,12 @@ def check_solo_loop_breaker(
                     unedited_probes = 0
                 elif tc_name in _COMMAND_TOOL_NAMES:
                     tc_cmd = _extract_cmd_str(tc_args)
-                    tc_shell, _ = strip_heredoc_bodies(tc_cmd)
-                    if is_python_command(tc_shell) and not _is_verification_cmd(tc_cmd):
+                    if builder_workload_mode:
+                        counted = _is_builder_counted_probe(tc_cmd, cfg)
+                    else:
+                        tc_shell, _ = strip_heredoc_bodies(tc_cmd)
+                        counted = is_python_command(tc_shell) and not _is_verification_cmd(tc_cmd)
+                    if counted:
                         probes_since_board += 1
                         unedited_probes += 1
 

@@ -4,7 +4,7 @@
 
 # Execution governor
 
-Parallel coding agents fail on physical host limits long before model capability saturates. Concurrent worktrees oversubscribe CPU and RAM, collide on service ports, launch long jobs on dirty source trees, flood context windows with unredirected stdout, or hang on bare read-eval-print loops (REPLs). **`execution-governor` (`v0.2.1`)** is a zero-dependency Python 3.9+ standard-library control plane for **Claude Code**, **Google Antigravity**, and **Gemini CLI**. It enforces cross-repo `fcntl`/`msvcrt` CPU and RAM leases, Apple Silicon performance-core (P-core) detection, a live resident set size (RSS) `SIGTERM -> SIGKILL` memory watchdog, SHA-256 dirty-tree preflight gates, executed-entrypoint heavy-command matching, non-voluntary trial and discard circuit breakers, and actionable JSON tool-boundary denials at **`0.331 ms` warm median (`p50`)** and **`0` LLM tokens**.
+Parallel coding agents fail on physical host limits long before model capability saturates. Concurrent worktrees oversubscribe CPU and RAM, collide on service ports, launch long jobs on dirty source trees, flood context windows with unredirected stdout, or hang on bare read-eval-print loops (REPLs). **`execution-governor` (`v0.2.2`)** is a zero-dependency Python 3.9+ standard-library control plane for **Claude Code**, **Google Antigravity**, and **Gemini CLI**. It enforces cross-repo `fcntl`/`msvcrt` CPU and RAM leases, Apple Silicon performance-core (P-core) detection, a live resident set size (RSS) and lifetime-peak-sum `SIGTERM -> SIGKILL` memory watchdog (`--guard-mode`), SHA-256 dirty-tree preflight gates, executed-entrypoint heavy-command matching with dry-run and pre-confirmation `--*fast-fail*` exemptions, role- and workload-aware solo-loop circuit breaking, non-voluntary trial and discard circuit breakers with plain-English and inherited human clearance, and actionable JSON tool-boundary denials at **`0.182 ms` warm median (`p50`)** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/execution-governor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/execution-governor/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -21,20 +21,20 @@ Hooks run deterministically across `UserPromptSubmit` / `PreInvocation`, `PreToo
 ## Benchmarks and runtime overhead
 
 <!-- BENCHMARK_TABLE_START -->
-Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` for `execution-governor v0.2.1` (`8,580` lines of code (LOC) across `9` `.py` modules in `src/execution_governor/`, `56` unit tests, `mypy --strict`, **`0` LLM tokens**). Warm in-process `decide()` handles absent-config no-ops in `0.055 ms` median (`p50`, `0.073 ms` `p99`) and reaches **`0.331 ms` median (`p50`)** (`1.720 ms` `p95`, **`2.128 ms` `p99`**, `2,038` ops/s) across `1,800` combined iterations:
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` for `execution-governor v0.2.2` (`10,232` lines of code (LOC) across `9` `.py` modules in `src/execution_governor/`, `63` unit tests, `mypy --strict`, **`0` LLM tokens**). Warm in-process `decide()` handles absent-config no-ops in `0.031 ms` median (`p50`, `0.074 ms` `p99`) and reaches **`0.182 ms` median (`p50`)** (`1.216 ms` `p95`, **`1.331 ms` `p99`**, `3,172` ops/s) across `1,800` combined iterations:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
-| PreToolUse warm no-op (absent config) | 300 | 0.055 | 0.060 | 0.073 |
-| PreToolUse universal shell hang guard (`python3` REPL block) | 300 | 0.026 | 0.029 | 0.035 |
-| PreToolUse `required_env` rewrite (Google Antigravity `overwrite`) | 300 | 0.553 | 0.738 | 0.820 |
-| PreToolUse `required_env` rewrite (Claude Code `updatedInput`) | 300 | 0.411 | 0.510 | 0.584 |
-| PreToolUse SHA-256 tree-digest preflight check (`12` `.py` files) | 300 | 1.688 | 2.155 | 2.518 |
-| Stop Dual-ETA (original vs. revised) slip check and uncovered-process scan | 300 | 0.118 | 0.149 | 0.165 |
-| **Combined warm in-process `decide()` (`2,038` ops/s, `0` LLM tokens)** | **1,800** | **0.331** | **1.720** | **2.128** |
-| Cold hook subprocess (`./hooks/governor_hook.py` via `/usr/bin/python3` shim) | 15 | 287.164 | 338.837 | 344.509 |
+| PreToolUse warm no-op (absent config) | 300 | 0.031 | 0.041 | 0.074 |
+| PreToolUse universal shell hang guard (`python3` REPL block) | 300 | 0.015 | 0.018 | 0.024 |
+| PreToolUse `required_env` rewrite (Google Antigravity `overwrite`) | 300 | 0.325 | 0.355 | 0.405 |
+| PreToolUse `required_env` rewrite (Claude Code `updatedInput`) | 300 | 0.238 | 0.253 | 0.264 |
+| PreToolUse SHA-256 tree-digest preflight check (`12` `.py` files) | 300 | 1.191 | 1.337 | 1.387 |
+| Stop Dual-ETA (original vs. revised) slip check and uncovered-process scan | 300 | 0.065 | 0.082 | 0.109 |
+| **Combined warm in-process `decide()` (`3,172` ops/s, `0` LLM tokens)** | **1,800** | **0.182** | **1.216** | **1.331** |
+| Cold hook subprocess (`./hooks/governor_hook.py`, `7` ops/s) | 15 | 144.881 | 150.611 | 151.511 |
 
-The cold subprocess row invokes macOS `/usr/bin/python3`, whose Apple developer-tools shim adds `194.2 ms` over direct `Python 3.14.3` cold hook startup (`92.965 ms` p50).
+*Scope: measured on `Python 3.14.3` (`Darwin arm64`) with zero LLM calls or tokens. Warm timings run `300` iterations per workload (`1,800` total) in-process, while the cold subprocess row spawns `15` standalone hook processes (`7` ops/s), dominated by Python interpreter startup.*
 <!-- BENCHMARK_TABLE_END -->
 
 ---
@@ -121,8 +121,8 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 |---|---|
 | `execution-governor` (stdin JSON) | Process a Claude Code, Google Antigravity, or Gemini CLI lifecycle hook event and write wire JSON to stdout |
 | `execution-governor --self-test` | Run deterministic built-in self-check (no-op allow and REPL hang guard) |
-| `execution-governor reserve run <NAME> [opts] -- <CMD...>` | Reserve a host CPU and RAM lease, spawn a child process group, and run the live RSS watchdog (exit `3` on watchdog kill, `4` on timeout) |
-| `execution-governor reserve adopt <NAME> [opts] <PGID...>` | Adopt running process groups by process group ID (PGID) into the host lease store and RSS watchdog |
+| `execution-governor reserve run <NAME> [--guard-mode live-rss\|lifetime-peak-sum] [opts] -- <CMD...>` | Reserve a host CPU and RAM lease, spawn a child process group, run the RSS watchdog (`live-rss` default or `lifetime-peak-sum`), and write `.agents/state/last_lease_summary.json` (exit `3` on watchdog kill, `4` on timeout) |
+| `execution-governor reserve adopt <NAME> [--guard-mode live-rss\|lifetime-peak-sum] [opts] <PGID...>` | Adopt running process groups by process group ID (PGID) into the host lease store, RSS watchdog, and `last_lease_summary.json` qualification tracker |
 | `execution-governor reserve status [--json]` | Inspect active host-singleton leases and remaining CPU and RAM headroom |
 | `execution-governor stamp-preflight [--root DIR] -- <CMD...>` | Run preflight verification and atomically write `.agents/state/preflight_receipt.json` |
 | `execution-governor clock status [--root DIR] [--json]` | Inspect immutable `roadmap_clock.json` and the cumulative slip banner |
@@ -144,22 +144,25 @@ flowchart LR
     AD --> SH["Shell Hang Firewall\nshell_safety.py\n(REPL, open-stdin hooks,\ndarwin Polars+fork, nohup &)"]
     AD --> CFG["Config Discovery\nconfig.py\n(29-key .agents/harness.json +\ngit worktree inheritance)"]
 
-    CFG --> EP["Executed-Entrypoint Parser\nshell_safety.py\n(extract_executed_entrypoints,\nis_excluded_non_heavy_command)"]
+    CFG --> EP["Executed-Entrypoint Parser\nshell_safety.py\n(extract_executed_entrypoints,\nis_excluded_non_heavy_command,\nis_dry_run_exempt_command)"]
     EP --> PF["Preflight Digest Gate\npreflight.py\n(SHA-256 watched globs)"]
     EP --> SC["Dual-ETA Clock, Canaries & Trial Limits\nschedule.py\n(roadmap_clock.json, wall ceiling,\nswarm_budget.json, ratchet_state.json)"]
-    CFG --> BR["Host-Singleton Lease Broker\nbroker.py\n(host_leases.json, P-core/RAM\nbudgets, live RSS watchdog)"]
-    EP --> AR["Artifact, Stdout & Loop Guards\nshell_safety.py\n(protected dirs, stdout redirect,\nroot-safe loop breaker, required_env +\nworktree port isolation)"]
+    CFG --> BR["Host-Singleton Lease Broker\nbroker.py\n(host_leases.json, P-core/RAM\nbudgets, live-rss / lifetime-peak-sum\nwatchdog & last_lease_summary.json)"]
+    EP --> AR["Artifact, Stdout & Loop Guards\nshell_safety.py\n(protected dirs, stdout redirect,\nrole/workload-aware loop breaker,\nrequired_env + worktree port isolation)"]
 ```
 
 ### Control surfaces
 
-1. **Executed-entrypoint heavy-command matching (`shell_safety.py`, `preflight.py`, `schedule.py`):**
+1. **Executed-entrypoint heavy-command matching and dry-run exemptions (`shell_safety.py`, `preflight.py`, `schedule.py`):**
    - `extract_executed_entrypoints()` strips heredoc bodies, splits shell segments and pipelines, and unwraps transparent execution wrappers (`VAR=val`, `env`, `command`, `time`, `nice`, `timeout`, `nohup`, `setsid`, `stdbuf`, `caffeinate`, `uv run`, `uvx`, `execution-governor reserve run ... --`, `*heavy_reservation.py run ... --`, Python startup flags, and bounded `sh -c` recursion) into structured `SegmentEntrypoint` records.
    - `heavy_script_globs` restricts matching to executed script paths or `-m <module>` entrypoints rather than raw command substrings, preventing false denials when a command prints or inspects a heavy script path.
    - `is_excluded_non_heavy_command()` excludes version-control, inspection, lint, type-check, test-runner, and merge-gate tools (`git`, `gh`, `ls`, `stat`, `wc`, `rg`, `grep`, `cat`, `head`, `tail`, `pytest`, `unittest`, `py_compile`, `compileall`, `mypy`, `ruff`, `ast-merge-gate`) from `heavy_script_globs` matching and `unrecorded_heavy_runs` increments.
-2. **Cross-repo CPU and RAM lease broker and RSS watchdog (`broker.py`):**
+   - `is_dry_run_exempt_command()` (backed by `DRY_RUN_EXEMPT_FLAGS`) exempts executed heavy segments carrying lightweight non-compute flags (`--dry-run`, `--dry-check`, `--stage dry-run`, `--stage=dry-run`, `--list`, `--help`, `-h`, `--version`, `--check`, `--explain`) across all four heavy-command gates (`lease`, `preflight`, `unredirected_stdout`, and `ratchet`), while genuine compute invocations still enforce every gate.
+   - `is_fast_fail_exempt_command()` exempts pre-confirmation screening commands carrying `--*fast-fail*` flags (or `--stage *fast-fail*`) from ratchet stall blocks and `unrecorded_heavy_runs` increments so fast-fail diagnostic checks do not burn trial budget before confirmation, while lease, preflight, and stdout-redirect gates remain enforced.
+2. **Cross-repo CPU and RAM lease broker, `--guard-mode`, and `last_lease_summary.json` (`broker.py`):**
    - Coordinates concurrent jobs across repositories and worktrees through one host-scoped `host_leases.json` and cross-platform `host_leases.lock` (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows), never sleeping while holding the lock.
    - Detects Apple Silicon performance cores (`hw.perflevel0.logicalcpu`) and physical RAM (`0.75 * RAM`), reaps dead PIDs automatically, enforces consecutive free-RAM start gates, and terminates process groups (`SIGTERM -> SIGKILL`, exit `3`) when per-worker RSS, group RSS, or host free-RAM floors breach limits.
+   - Supports `--guard-mode {live-rss,lifetime-peak-sum}` (default `live-rss`) on `reserve run` and `reserve adopt`. In `lifetime-peak-sum` mode, the watchdog also fails and stops the process group when the sum of live members' kernel lifetime peak footprints exceeds `limit_gib`. Every leased run writes qualification telemetry (`qualified`, `did_not_qualify`, or `measured_overrun`, plus `top_lifetime_peak_sum_gib` and `guard_mode`) to `.agents/state/last_lease_summary.json` (accessible via `last_lease_summary_path()` and `read_last_lease_summary()`).
    - `Stop` hooks block (`lease.uncovered_heavy_process`) when uncovered heavy workspace processes exceed RSS limits outside the lease broker.
 3. **SHA-256 dirty-tree preflight gate (`preflight.py`):**
    - `stamp-preflight` runs your fast verification command, records wall duration and peak RSS MiB, computes a deterministic SHA-256 digest over `watched_source_globs`, and atomically writes `.agents/state/preflight_receipt.json`.
@@ -167,10 +170,11 @@ flowchart LR
 4. **Immutable Dual-ETA clock, canary wall ceiling, swarm budgets, and discard/trial limits (`schedule.py`):**
    - Locks `original_eta_utc` once in `.agents/state/roadmap_clock.json` and injects a `[HARNESS CLOCK]` banner at `UserPromptSubmit` / `PreInvocation`.
    - Blocks Markdown timing, memory, or ETA tables containing bare `ESTIMATE`, `TBD`, or `MISSING` placeholders (`schedule.unmeasured_estimate_denied`), projects multi-unit runs from `canary_receipts.json` against `max_stage_wall_minutes` (`schedule.wall_ceiling_denied`), enforces `.agents/swarm_budget.json` cutoffs (`budget.cutoff_exceeded`), and blocks slipped `Stop` replies claiming unnegated `"on track"`, `"on schedule"`, or an ETA without citing both `"original"` and `"slip"` (`schedule.unreported_slip_denied`).
-   - Tracks heavy probe launches (`unrecorded_heavy_runs`) and `keep`/`discard`/`infra`/`reset` verdicts in `.agents/state/ratchet_state.json` via `record-ratchet`. Auto-refunds non-OOM failures faster than `min_ratchet_heavy_duration_seconds` (default `5.0` s), rejects `--status infra` on zero-exit runs, watchdog stops, runs at or above `5.0` s, or beyond `max_consecutive_ratchet_infra` (default `3`), blocks agent shell self-resets (`ratchet.self_override_denied`), and pauses heavy runs once consecutive discards reach `max_ratchet_discards` (`ratchet.stall_human_review_required`) or total trials since reset reach `max_ratchet_trials_per_reset` (default `6` when discards are enabled, `ratchet.trial_budget_human_review_required`).
+   - Tracks heavy probe launches (`unrecorded_heavy_runs`) and `keep`/`discard`/`infra`/`reset` verdicts in `.agents/state/ratchet_state.json` via `record-ratchet`. Auto-refunds non-OOM failures faster than `min_ratchet_heavy_duration_seconds` (default `5.0` s), rejects `--status infra` on zero-exit runs, watchdog stops, runs at or above `5.0` s, or beyond `max_consecutive_ratchet_infra` (default `3`), and pauses heavy runs once consecutive discards reach `max_ratchet_discards` (`ratchet.stall_human_review_required`) or total trials since reset reach `max_ratchet_trials_per_reset` (default `6` when discards are enabled, `ratchet.trial_budget_human_review_required`).
+   - **Zero-approval-friction ratchet clearance (`resolve_ratchet_clearance()`):** Collects multi-message human turn windows across all messages since the last assistant `Stop` boundary (`turn_context_from_transcript()` and `combine_turn_window()`). Accepts literal `[allow-ratchet]`, direct plain-English clearance (`"allow ratchet"`, `"reset the ratchet"`, `"clear ratchet"`, `"ratchet reset"`), and contextual approvals (`"approved"`, `"proceed"`) when the immediately preceding assistant message cited a ratchet stall, trial-budget limit, or `record-ratchet --status reset`, strictly outside code spans and negated clauses. Root coordinators with verified human clearance may execute `execution-governor record-ratchet --status reset`, while dispatched workers inherit bounded parent-to-worker clearance (up to `2` hops via `sender=<uuid>` headers) for leased heavy runs but remain blocked from invoking `record-ratchet --status reset` directly (`ratchet.self_override_denied`).
 5. **Shell hang firewall, stdout redirect guard, artifact safety, and worktree port isolation (`shell_safety.py`):**
    - Runs globally even without `.agents/harness.json`. Blocks bare Python REPLs (`shell.interactive_repl_denied`), open-stdin hook invocations (`shell.hook_stdin_hang_denied`), macOS Polars + `fork` deadlocks (`shell.macos_polars_fork_denied`), and detached `nohup`/`setsid ... &` or `disown` without `wait` (`shell.detached_background_denied`).
-   - Workspace protections deny unleased heavy runs when `require_lease_for_heavy_commands` is enabled (`lease.unleased_heavy_command_denied`, override `[allow-unleased]`), forbidden `--force` rebuild flags (`artifact.force_flag_denied`), `rm -rf` and `shutil.rmtree` targeting `protected_output_dirs` or inside `finally:` blocks (`artifact.protected_dir_delete_denied`), inline sweeps over `frozen_eval_metrics` (`budget.inline_outcome_sweep_denied`), unredirected heavy stdout when `require_heavy_log_redirect` is enabled (`heavy_cmd.unredirected_stdout`), and runaway unedited worker probe loops (`solo_loop.circuit_breaker`, with line-0 root-prompt protection and brain transcript fallback). Auto-injects missing `required_env` thread caps and deterministic linked-worktree `COMPOSE_PROJECT_NAME` / `GOVERNOR_WORKTREE_PORT_OFFSET` isolation (`env.required_injected`).
+   - Workspace protections deny unleased heavy runs when `require_lease_for_heavy_commands` is enabled (`lease.unleased_heavy_command_denied`, override `[allow-unleased]`), forbidden `--force` rebuild flags (`artifact.force_flag_denied`), `rm -rf` and `shutil.rmtree` targeting `protected_output_dirs` or inside `finally:` blocks (`artifact.protected_dir_delete_denied`), inline sweeps over `frozen_eval_metrics` (`budget.inline_outcome_sweep_denied`), unredirected heavy stdout when `require_heavy_log_redirect` is enabled (`heavy_cmd.unredirected_stdout`), and runaway unedited worker probe loops (`solo_loop.circuit_breaker`, which protects root prompts, exempts read-only and verification roles `[scout]`, `[q-scout]`, `[scout-low]`, `[cross-audit]`, `[triad-audit]`, `[forensic]`, `[grunt]`, and `[grunt-low]`, and counts only heavy or iterative evaluation probes for `[builder*]` and `[dyad]` workers). Auto-injects missing `required_env` thread caps and deterministic linked-worktree `COMPOSE_PROJECT_NAME` / `GOVERNOR_WORKTREE_PORT_OFFSET` isolation (`env.required_injected`).
 
 ### Cloud CI/CD, JSONL transcripts, and MCP interoperability
 
@@ -194,16 +198,16 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete control-pla
 
 ## Composable control-plane suite
 
-All five packages under [`github.com/lusignan`](https://github.com/lusignan) total **`67,226` LOC**, **`61` modules**, and **`454` unit tests** with zero external runtime dependencies and `0` LLM tokens:
+All five packages under [`github.com/lusignan`](https://github.com/lusignan) total **`73,260` LOC**, **`61` modules**, and **`493` unit tests** with zero external runtime dependencies and `0` LLM tokens:
 
 | Package | Lifecycle boundary | What it enforces (`0` LLM tokens) | Canonical `src/` size | Warm median (p50) and tests |
 |---|---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits, and JSONL replay | `23,312` LOC, `18` modules | `0.293 ms` warm router (`2.744 ms` 5-stage C-shim CLI), `204` tests |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard, and isolated `git worktree` trial merges | `10,248` LOC, `9` modules | `2.227 ms` warm 3-module p50, `56` tests |
-| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, `git reset`-proof multi-trial hurdles, stdout numeric/citation provenance checks, and 15-check Git eval auditing | `17,429` LOC, `15` modules | `0.433 ms` warm p50, `106` tests |
-| **[`execution-governor`](https://github.com/lusignan/execution-governor)** | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, executed-entrypoint preflight gate, trial/discard circuit breaker, and worktree port isolation | `8,580` LOC, `9` modules | `0.331 ms` warm `decide()` p50, `56` tests |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks, and SHA-256 frozen-shard seals | `7,657` LOC, `10` modules | `0.649 ms` warm p50, `32` tests |
-| **Suite total** | **All hook and CI boundaries** | **Zero-dependency Python 3.9+ stdlib control plane** | **`67,226` LOC, `61` modules** | **`454` unit tests** |
+| [`eutectic`](https://github.com/lusignan/eutectic) (`v0.4.1`) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, Turn-1 delta worker horizons, read/test sandboxes, isolated AST diff audits, and JSONL replay | `26,410` LOC (`+530` shim), `18` modules | `0.292 ms` warm router (`2.455 ms` 5-stage C-shim CLI), `224` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`v0.2.1`) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard, and isolated `git worktree` trial merges | `10,347` LOC, `9` modules | `2.227 ms` warm 3-module p50, `57` tests |
+| [`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks) (`v0.3.1`) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, entity- and metric-scoped numeric lineage, `git reset`-proof multi-trial hurdles, scientific loop, harvester PDF title guards, and 15-check Git eval auditing | `18,576` LOC, `15` modules | `0.594 ms` warm `decide()` p50, `116` tests |
+| **[`execution-governor`](https://github.com/lusignan/execution-governor)** (`v0.2.2`) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, `live-rss` and `lifetime-peak-sum` watchdog, executed-entrypoint preflight gate with dry-run and `--*fast-fail*` exemptions, role- and workload-aware loop breaker, trial/discard circuit breaker with plain-English and inherited clearance, and worktree port isolation | `10,232` LOC, `9` modules | `0.182 ms` warm `decide()` p50, `63` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) (`v0.2.1`) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks, `HEAD`-verified shard grandfathering, and SHA-256 frozen-shard seals | `7,695` LOC, `10` modules | `2.766 ms` repository verify p50, `33` tests |
+| **Suite total** | **All hook and CI boundaries** | **Zero-dependency Python 3.9+ stdlib control plane** | **`73,260` LOC, `61` modules** | **`493` unit tests** |
 
 ---
 

@@ -1,6 +1,7 @@
 """Tests for host-singleton CPU/RAM lease broker, RSS watchdog, and Stop enforcement."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -16,7 +18,9 @@ from tests.helpers import make_governed_repo
 # isort: split
 from execution_governor.adapters import decide, explain_decision
 from execution_governor.broker import (
+    DEFAULT_GUARD_MODE,
     GIB,
+    GUARD_MODES,
     MIB,
     LeaseRecord,
     _parse_cgroup_v2_relpath,
@@ -25,16 +29,20 @@ from execution_governor.broker import (
     acquire_host_lease,
     create_cgroup_memory_cap,
     descendant_pids,
+    guard_process_groups,
+    last_lease_summary_path,
     lease_is_alive,
     load_active_leases,
     pid_is_alive,
     process_footprint_bytes,
     process_start_epoch,
+    read_last_lease_summary,
     reserve_adopt,
     reserve_run,
     resolve_lease_dir,
     resolve_writable_cgroup_v2_dir,
 )
+from execution_governor.cli import main
 from execution_governor.config import HarnessConfig
 
 
@@ -656,6 +664,273 @@ class TestBrokerAndRssLeases(unittest.TestCase):
             self.assertTrue(cap.attach_pid(7777))
             self.assertEqual((sub_dir / "cgroup.procs").read_text(encoding="utf-8").strip(), "7777")
             cap.cleanup()
+
+    def test_guard_mode_live_rss_vs_lifetime_peak_sum_and_summary_json(self) -> None:
+        self.assertEqual(GUARD_MODES, ("live-rss", "lifetime-peak-sum"))
+        self.assertEqual(DEFAULT_GUARD_MODE, "live-rss")
+
+        # LeaseRecord round-trips guard_mode and defaults legacy records to live-rss.
+        legacy_rec = LeaseRecord.from_dict(
+            {
+                "lease_id": "legacy-1",
+                "name": "legacy",
+                "repo_root": "/tmp/repo",
+                "holder_pid": 1234,
+                "cores": 2,
+                "limit_gib": 4.0,
+                "member_limit_mib": 1024.0,
+                "covered_pgids": [1234],
+                "started_at_utc": "2026-11-29T10:00:00Z",
+                "started_epoch": 1795860000.0,
+            }
+        )
+        assert legacy_rec is not None
+        self.assertEqual(legacy_rec.guard_mode, "live-rss")
+        peak_rec = LeaseRecord.from_dict({**legacy_rec.to_dict(), "guard_mode": "lifetime-peak-sum"})
+        assert peak_rec is not None
+        self.assertEqual(peak_rec.guard_mode, "lifetime-peak-sum")
+        self.assertEqual(peak_rec.to_dict()["guard_mode"], "lifetime-peak-sum")
+
+        # Invalid guard_mode raises ValueError.
+        with self.assertRaises(ValueError):
+            guard_process_groups([999999], guard_mode="invalid-mode", procs_fn=list)
+
+        # Helper producing two live workers for one poll before exiting.
+        def make_two_worker_procs() -> list[list[tuple[int, int, int, str]]]:
+            return [
+                [
+                    (910001, 1, 910001, "python3 worker_a.py"),
+                    (910002, 910001, 910001, "python3 worker_b.py"),
+                ],
+                [],
+            ]
+
+        # A. Qualified: live sum (600 MiB) and lifetime peak sum (800 MiB) both <= 2.0 GiB.
+        for mode in GUARD_MODES:
+            seq = iter(make_two_worker_procs())
+            rep_q = guard_process_groups(
+                [910001],
+                max_group_rss_gib=2.0,
+                max_worker_rss_mib=1024.0,
+                stop_floor_free_ram_gb=2.0,
+                guard_mode=mode,
+                watchdog_poll_seconds=0.01,
+                procs_fn=lambda s=seq: next(s, []),  # type: ignore[misc]
+                footprint_fn=lambda _pid: (300 * MIB, 400 * MIB),
+                read_free_fn=lambda: 12.0,
+            )
+            self.assertFalse(rep_q["stopped"], mode)
+            self.assertFalse(rep_q["failed"], mode)
+            self.assertEqual(rep_q["guard_mode"], mode)
+            self.assertEqual(rep_q["qualification"], "qualified", mode)
+            self.assertAlmostEqual(rep_q["top_gib"], round(600 / 1024, 4), places=4)
+            self.assertAlmostEqual(rep_q["top_lifetime_peak_sum_gib"], round(800 / 1024, 4), places=4)
+
+        # B. Live sum (800 MiB <= 2.0 GiB), per-worker (1400 MiB <= 2048 MiB),
+        #    but lifetime peak sum (2800 MiB = 2.7344 GiB > 2.0 GiB):
+        #    live-rss allows and marks did_not_qualify; lifetime-peak-sum stops and fails!
+        seq_live = iter(make_two_worker_procs())
+        rep_live = guard_process_groups(
+            [910001],
+            max_group_rss_gib=2.0,
+            max_worker_rss_mib=2048.0,
+            stop_floor_free_ram_gb=2.0,
+            guard_mode="live-rss",
+            watchdog_poll_seconds=0.01,
+            procs_fn=lambda: next(seq_live, []),
+            footprint_fn=lambda _pid: (400 * MIB, 1400 * MIB),
+            read_free_fn=lambda: 12.0,
+        )
+        self.assertFalse(rep_live["stopped"])
+        self.assertFalse(rep_live["failed"])
+        self.assertEqual(rep_live["kind"], "")
+        self.assertEqual(rep_live["qualification"], "did_not_qualify")
+        self.assertAlmostEqual(rep_live["top_gib"], round(800 / 1024, 4), places=4)
+        self.assertAlmostEqual(rep_live["top_lifetime_peak_sum_gib"], round(2800 / 1024, 4), places=4)
+
+        seq_peak = iter(make_two_worker_procs())
+        with mock.patch("execution_governor.broker._terminate_groups") as mock_term:
+            rep_peak = guard_process_groups(
+                [910001],
+                max_group_rss_gib=2.0,
+                max_worker_rss_mib=2048.0,
+                stop_floor_free_ram_gb=2.0,
+                guard_mode="lifetime-peak-sum",
+                watchdog_poll_seconds=0.01,
+                procs_fn=lambda: next(seq_peak, []),
+                footprint_fn=lambda _pid: (400 * MIB, 1400 * MIB),
+                read_free_fn=lambda: 12.0,
+            )
+            mock_term.assert_called_once()
+        self.assertTrue(rep_peak["stopped"])
+        self.assertTrue(rep_peak["failed"])
+        self.assertEqual(rep_peak["kind"], "lifetime_peak_sum_overrun")
+        self.assertEqual(rep_peak["qualification"], "did_not_qualify")
+        self.assertAlmostEqual(rep_peak["top_lifetime_peak_sum_gib"], round(2800 / 1024, 4), places=4)
+
+        # C. Live concurrent group RSS overrun (2400 MiB > 2.0 GiB) is measured_overrun in both modes.
+        for mode in GUARD_MODES:
+            seq_over = iter(make_two_worker_procs())
+            with mock.patch("execution_governor.broker._terminate_groups") as mock_term:
+                rep_over = guard_process_groups(
+                    [910001],
+                    max_group_rss_gib=2.0,
+                    max_worker_rss_mib=2048.0,
+                    stop_floor_free_ram_gb=2.0,
+                    guard_mode=mode,
+                    watchdog_poll_seconds=0.01,
+                    procs_fn=lambda s=seq_over: next(s, []),  # type: ignore[misc]
+                    footprint_fn=lambda _pid: (1200 * MIB, 1200 * MIB),
+                    read_free_fn=lambda: 12.0,
+                )
+                mock_term.assert_called_once()
+            self.assertTrue(rep_over["stopped"], mode)
+            self.assertEqual(rep_over["kind"], "group_rss_overrun", mode)
+            self.assertEqual(rep_over["qualification"], "measured_overrun", mode)
+
+        # D. End-to-end reserve_run, reserve_adopt, and CLI --guard-mode + lease summary JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = make_governed_repo(tmp_dir / "repo")
+            lease_dir = tmp_dir / "leases"
+            cfg = HarnessConfig(
+                workspace_root=repo,
+                authorized_cores=2,
+                host_max_cores=4,
+                host_max_ram_gib=8.0,
+                min_free_ram_gb=4.0,
+                stop_floor_free_ram_gb=2.0,
+                max_worker_rss_mib=4096.0,
+                max_group_rss_gib=2.0,
+            )
+
+            # live-rss passes when live RSS <= 2 GiB even if lifetime peak > 2 GiB, and writes summary JSON.
+            rc_live = reserve_run(
+                "live-mode-ok",
+                [sys.executable, "-c", "import time; time.sleep(0.08)"],
+                root=repo,
+                cfg=cfg,
+                guard_mode="live-rss",
+                reads=1,
+                poll_seconds=0.01,
+                watchdog_poll_seconds=0.02,
+                lease_dir=lease_dir,
+                read_free_fn=lambda: 12.0,
+                footprint_fn=lambda _pid: (512 * MIB, 2500 * MIB),
+            )
+            self.assertEqual(rc_live, 0)
+            sum_live = read_last_lease_summary(repo)
+            self.assertIsNotNone(sum_live)
+            assert sum_live is not None
+            self.assertTrue(last_lease_summary_path(repo).is_file())
+            self.assertEqual(sum_live["guard_mode"], "live-rss")
+            self.assertEqual(sum_live["qualification"], "did_not_qualify")
+            self.assertGreater(sum_live["top_lifetime_peak_sum_gib"], 2.0)
+            self.assertFalse(sum_live["stopped"])
+
+            # lifetime-peak-sum stops and returns 3 when lifetime peak > 2 GiB, writing did_not_qualify summary.
+            rc_peak = reserve_run(
+                "peak-mode-stop",
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                root=repo,
+                cfg=cfg,
+                guard_mode="lifetime-peak-sum",
+                reads=1,
+                poll_seconds=0.01,
+                watchdog_poll_seconds=0.02,
+                lease_dir=lease_dir,
+                read_free_fn=lambda: 12.0,
+                footprint_fn=lambda _pid: (512 * MIB, 2500 * MIB),
+            )
+            self.assertEqual(rc_peak, 3)
+            sum_peak = read_last_lease_summary(repo)
+            assert sum_peak is not None
+            self.assertEqual(sum_peak["guard_mode"], "lifetime-peak-sum")
+            self.assertEqual(sum_peak["kind"], "lifetime_peak_sum_overrun")
+            self.assertEqual(sum_peak["qualification"], "did_not_qualify")
+            self.assertTrue(sum_peak["stopped"])
+            self.assertGreater(sum_peak["top_lifetime_peak_sum_gib"], 2.0)
+
+            # reserve_adopt with lifetime-peak-sum terminates and persists lease summary JSON.
+            if sys.platform != "win32":
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    start_new_session=True,
+                )
+                try:
+                    rep_adopt = reserve_adopt(
+                        "adopt-peak-stop",
+                        [proc.pid],
+                        root=repo,
+                        cfg=cfg,
+                        guard_mode="lifetime-peak-sum",
+                        watchdog_poll_seconds=0.02,
+                        lease_dir=lease_dir,
+                        read_free_fn=lambda: 12.0,
+                        footprint_fn=lambda _pid: (512 * MIB, 2500 * MIB),
+                    )
+                    proc.wait(timeout=5.0)
+                    self.assertTrue(rep_adopt["stopped"])
+                    self.assertEqual(rep_adopt["kind"], "lifetime_peak_sum_overrun")
+                    self.assertEqual(rep_adopt["qualification"], "did_not_qualify")
+                    sum_adopt = read_last_lease_summary(repo)
+                    assert sum_adopt is not None
+                    self.assertEqual(sum_adopt["guard_mode"], "lifetime-peak-sum")
+                    self.assertEqual(sum_adopt["qualification"], "did_not_qualify")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+
+            # CLI parsing for reserve --help, reserve run --guard-mode, reserve adopt --guard-mode,
+            # and invalid --guard-mode rejection.
+            help_buf = io.StringIO()
+            with redirect_stdout(help_buf):
+                self.assertEqual(main(["reserve", "--help"]), 0)
+            self.assertIn("--guard-mode {live-rss,lifetime-peak-sum}", help_buf.getvalue())
+
+            with mock.patch("execution_governor.cli.reserve_run", return_value=0) as mock_rr:
+                rc_cli_run = main(
+                    [
+                        "reserve",
+                        "run",
+                        "cli-job",
+                        "--guard-mode",
+                        "lifetime-peak-sum",
+                        "--root",
+                        str(repo),
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "print('ok')",
+                    ]
+                )
+                self.assertEqual(rc_cli_run, 0)
+                self.assertEqual(mock_rr.call_args.kwargs["guard_mode"], "lifetime-peak-sum")
+
+            with mock.patch(
+                "execution_governor.cli.reserve_adopt",
+                return_value={"stopped": False, "failed": False},
+            ) as mock_ra:
+                rc_cli_adopt = main(
+                    [
+                        "reserve",
+                        "adopt",
+                        "cli-adopt",
+                        "--guard-mode",
+                        "lifetime-peak-sum",
+                        "--root",
+                        str(repo),
+                        "12345",
+                    ]
+                )
+                self.assertEqual(rc_cli_adopt, 0)
+                self.assertEqual(mock_ra.call_args.kwargs["guard_mode"], "lifetime-peak-sum")
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf), self.assertRaises(SystemExit) as cm:
+                main(["reserve", "run", "bad-mode", "--guard-mode", "bogus", "--", "echo", "hi"])
+            self.assertEqual(cm.exception.code, 2)
 
 
 if __name__ == "__main__":
