@@ -33,6 +33,7 @@ from execution_governor.schedule import (
     parse_iso_utc,
     record_ratchet_heavy_run,
 )
+from execution_governor.shell_safety import is_excluded_non_heavy_command
 
 GIB = 1024**3
 MIB = 1024**2
@@ -1264,12 +1265,13 @@ def reserve_run(
     """Acquire a host lease, run `cmd` in its own process group under the RSS watchdog, and return exit code."""
     eff_cfg = cfg or HarnessConfig(workspace_root=root)
     cmd_str = shlex.join(cmd)
+    ratchet_tracks_cmd = eff_cfg.ratchet_enabled and not is_excluded_non_heavy_command(cmd_str)
     allow_env = os.environ.get("EXECUTION_GOVERNOR_ALLOW_RATCHET", "").strip().lower() in (
         "1",
         "true",
         "yes",
     )
-    if eff_cfg.ratchet_enabled:
+    if ratchet_tracks_cmd:
         stall_reason = check_ratchet_stall(
             cmd_str,
             root,
@@ -1317,7 +1319,7 @@ def reserve_run(
                 proc = subprocess.Popen(list(cmd), **popen_kwargs)
                 if cgroup_cap is not None:
                     cgroup_cap.attach_pid(proc.pid)
-                if eff_cfg.ratchet_enabled:
+                if ratchet_tracks_cmd:
                     record_ratchet_heavy_run(root, cmd_str, name=name)
                 update_lease_covered_pgids(
                     lease.lease_id,
@@ -1339,7 +1341,7 @@ def reserve_run(
                 )
                 rc = proc.wait()
                 elapsed_s = max(0.0, time.monotonic() - run_start_mono)
-                if eff_cfg.ratchet_enabled:
+                if ratchet_tracks_cmd:
                     finalize_ratchet_heavy_run(
                         root,
                         elapsed_seconds=elapsed_s,

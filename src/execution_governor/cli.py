@@ -28,7 +28,7 @@ from execution_governor.schedule import (
     utc_now,
 )
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 _USAGE_SUMMARY = """usage: execution-governor [--version] [--self-test] <command> [options]
        execution-governor  (reads hook JSON from stdin and writes decision JSON to stdout)

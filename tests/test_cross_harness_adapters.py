@@ -185,7 +185,7 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
         with redirect_stdout(buf_ver):
             rc_ver = main(["--version"])
         self.assertEqual(rc_ver, 0)
-        self.assertIn("0.2.0", buf_ver.getvalue())
+        self.assertIn("0.2.1", buf_ver.getvalue())
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_governed_repo(Path(tmp) / "repo")

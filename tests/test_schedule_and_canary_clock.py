@@ -27,6 +27,7 @@ from execution_governor.cli import main
 from execution_governor.config import discover_harness_config
 from execution_governor.preflight import compute_tree_digest
 from execution_governor.schedule import (
+    is_reserve_run_command,
     ratchet_state_path,
     read_ratchet_state,
     read_roadmap_clock,
@@ -1380,6 +1381,170 @@ class TestScheduleAndCanaryClock(unittest.TestCase):
             record_ratchet_heavy_run(repo, heavy_cmd, duration_seconds=0.4, exit_code=2, now_dt=t0)
             with self.assertRaises(ValueError):
                 record_ratchet_outcome(repo, "infra", note="fourth consecutive", cfg=cfg, now_dt=t0)
+
+    def test_ratchet_and_budget_exclude_non_heavy_entrypoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_governed_repo(
+                Path(tmp) / "repo",
+                {
+                    "ratchet_enabled": True,
+                    "max_ratchet_discards": 2,
+                    "heavy_script_globs": ["pipelines/**/run_*.py"],
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                    "required_env": {},
+                },
+            )
+            lease_dir = Path(tmp) / "leases"
+            (repo / "src").mkdir()
+            src_m = repo / "src" / "m.py"
+            src_m.write_text("x = 1\n", encoding="utf-8")
+            t0 = dt.datetime(2026, 11, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+            digest = compute_tree_digest(repo, ["src/**/*.py", "configs/**/*.toml"])
+            (repo / ".agents" / "state" / "preflight_receipt.json").write_text(
+                json.dumps({"status": "PASS", "passed": True, "tree_digest": digest, "timestamp_epoch": t0.timestamp()}),
+                encoding="utf-8",
+            )
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+
+            # is_reserve_run_command ignores commit messages / heredocs / admin subcommands
+            # and detects wrapped reserve run variants.
+            self.assertFalse(
+                is_reserve_run_command("git commit -m 'execution-governor reserve run job -- python3 train_stage.py'")
+            )
+            self.assertFalse(is_reserve_run_command("execution-governor reserve status"))
+            self.assertFalse(
+                is_reserve_run_command(
+                    "cat <<'EOF'\nexecution-governor reserve run job -- python3 train_stage.py\nEOF"
+                )
+            )
+            for res_cmd in (
+                "execution-governor reserve run job -- python3 train_stage.py",
+                "python3 -m execution_governor reserve run job -- python3 train_stage.py",
+                "python3 tools/custom_heavy_reservation.py run job -- python3 train_stage.py",
+                "env FOO=1 execution-governor.exe reserve run job -- python3 train_stage.py",
+            ):
+                self.assertTrue(is_reserve_run_command(res_cmd), res_cmd)
+
+            excluded_cmds = (
+                "git add pipelines/vnext/run_stage.py",
+                "git commit -m 'pipelines/vnext/run_stage.py train_stage.py'",
+                "git commit -F - <<'EOF'\npython3 pipelines/vnext/run_stage.py\nEOF",
+                "gh pr view 12 --comments",
+                "ls -la pipelines/vnext/run_stage.py",
+                "stat pipelines/vnext/run_stage.py",
+                "wc -l pipelines/vnext/run_stage.py",
+                "rg train_stage.py pipelines/vnext/run_stage.py",
+                "grep -n run_stage pipelines/vnext/run_stage.py",
+                "cat pipelines/vnext/run_stage.py",
+                "head -n 10 pipelines/vnext/run_stage.py",
+                "tail -n 10 pipelines/vnext/run_stage.py",
+                "pytest tests/test_train_stage.py",
+                "python3 -m pytest pipelines/vnext/run_stage.py",
+                "python3 -m unittest tests/test_train_stage.py",
+                "python3 -m py_compile pipelines/vnext/run_stage.py",
+                "python3 -m compileall pipelines/",
+                "python3 -m mypy pipelines/vnext/run_stage.py",
+                "mypy pipelines/vnext/run_stage.py",
+                "ruff check pipelines/vnext/run_stage.py",
+                "uvx --offline ruff check pipelines/vnext/run_stage.py",
+                "ast-merge-gate --base main",
+                "python3 -m ast_merge_gate --base main",
+                "python3 scripts/helper.py --target pipelines/vnext/run_stage.py",
+            )
+
+            # 1. PostToolUse for excluded commands never creates or increments unrecorded_heavy_runs.
+            for idx, cmd in enumerate(excluded_cmds):
+                payload = agy_cmd_payload(cmd, repo, event="PostToolUse", call_id=f"ex-{idx}", extra={"exitCode": 0})
+                decide(payload, now=t0)
+            self.assertIsNone(read_ratchet_state(repo))
+
+            # 2. Stall the ratchet (2/2 discards): excluded commands and excluded reserve_run targets stay unblocked.
+            record_ratchet_outcome(repo, "discard", note="d1", cfg=cfg, now_dt=t0)
+            record_ratchet_outcome(repo, "discard", note="d2", cfg=cfg, now_dt=t0)
+            for cmd in excluded_cmds:
+                d_ok = explain_decision(agy_cmd_payload(cmd, repo), now=t0)
+                self.assertNotEqual(d_ok.rule_id, "ratchet.stall_human_review_required", cmd)
+
+            rc_excl_res = reserve_run(
+                "verify-py-compile",
+                [sys.executable, "-m", "py_compile", str(src_m)],
+                root=repo,
+                cfg=cfg,
+                reads=1,
+                poll_seconds=0.01,
+                watchdog_poll_seconds=0.02,
+                lease_dir=lease_dir,
+                read_free_fn=lambda: 12.0,
+                footprint_fn=lambda _pid: (10 * MIB, 10 * MIB),
+            )
+            self.assertEqual(rc_excl_res, 0)
+            st_after_excl = read_ratchet_state(repo)
+            assert st_after_excl is not None
+            self.assertEqual(st_after_excl["unrecorded_heavy_runs"], 0)
+
+            # 3. Genuine heavy runs are still blocked when stalled.
+            for heavy_cmd in (
+                "python3 pipelines/vnext/run_stage.py",
+                "python3 -m pipelines.vnext.run_stage",
+                "uv run python3 pipelines/vnext/run_stage.py",
+                "./pipelines/vnext/run_stage.py",
+                "execution-governor reserve run job -- python3 pipelines/vnext/run_stage.py | tee run.log",
+            ):
+                d_blk = explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0)
+                self.assertEqual(d_blk.rule_id, "ratchet.stall_human_review_required", heavy_cmd)
+
+            # 4. After reset, unleased heavy PostToolUse increments unrecorded_heavy_runs once,
+            # while leased `reserve run ... | tee run.log` PostToolUse does not double-count.
+            record_ratchet_outcome(repo, "reset", note="human review", cfg=cfg, now_dt=t0)
+            decide(
+                agy_cmd_payload(
+                    "python3 pipelines/vnext/run_stage.py | tee run.log",
+                    repo,
+                    event="PostToolUse",
+                    call_id="heavy-unleased",
+                    extra={"exitCode": 0},
+                ),
+                now=t0,
+            )
+            st_one = read_ratchet_state(repo)
+            assert st_one is not None
+            self.assertEqual(st_one["unrecorded_heavy_runs"], 1)
+
+            decide(
+                agy_cmd_payload(
+                    "execution-governor reserve run job -- python3 pipelines/vnext/run_stage.py | tee run.log",
+                    repo,
+                    event="PostToolUse",
+                    call_id="heavy-leased",
+                    extra={"exitCode": 0},
+                ),
+                now=t0,
+            )
+            st_still_one = read_ratchet_state(repo)
+            assert st_still_one is not None
+            self.assertEqual(st_still_one["unrecorded_heavy_runs"], 1)
+
+            # 5. Swarm compute cutoff does not false-trip on commit messages or excluded reserve run targets.
+            (repo / ".agents" / "swarm_budget.json").write_text(
+                json.dumps({"compute_cutoff_epoch": (t0 - dt.timedelta(seconds=60)).timestamp()}),
+                encoding="utf-8",
+            )
+            d_git_cutoff = explain_decision(
+                agy_cmd_payload("git commit -m 'execution-governor reserve run job -- python3 train_stage.py'", repo),
+                now=t0,
+            )
+            self.assertNotEqual(d_git_cutoff.rule_id, "budget.cutoff_exceeded")
+            d_excl_cutoff = explain_decision(
+                agy_cmd_payload("execution-governor reserve run job -- pytest tests/", repo),
+                now=t0,
+            )
+            self.assertNotEqual(d_excl_cutoff.rule_id, "budget.cutoff_exceeded")
+            d_heavy_cutoff = explain_decision(
+                agy_cmd_payload("execution-governor reserve run job -- python3 pipelines/vnext/run_stage.py", repo),
+                now=t0,
+            )
+            self.assertEqual(d_heavy_cutoff.rule_id, "budget.cutoff_exceeded")
 
 
 if __name__ == "__main__":

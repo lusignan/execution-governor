@@ -13,8 +13,8 @@ from tests.helpers import agy_cmd_payload, make_governed_repo
 
 # isort: split
 from execution_governor.adapters import explain_decision
-from execution_governor.config import discover_harness_config
-from execution_governor.preflight import compute_tree_digest, stamp_preflight
+from execution_governor.config import HarnessConfig, discover_harness_config
+from execution_governor.preflight import compute_tree_digest, matches_heavy_command, stamp_preflight
 
 
 class TestPreflightDigestGate(unittest.TestCase):
@@ -154,6 +154,104 @@ class TestPreflightDigestGate(unittest.TestCase):
                 now=t0,
             )
             self.assertNotEqual(d_all_help.rule_id, "preflight.dirty_tree_denied")
+
+    def test_executed_entrypoint_only_heavy_glob_and_pattern_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_governed_repo(
+                Path(tmp) / "repo",
+                {
+                    "heavy_script_globs": ["pipelines/**/run_*.py", "src/pkg/heavy_*.py"],
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                },
+            )
+            (repo / "src").mkdir()
+            (repo / "src" / "trainer.py").write_text("VALUE = 1\n", encoding="utf-8")
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+            t0 = dt.datetime(2026, 11, 29, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+            heredoc_git = (
+                "git commit -F - <<'EOF'\n"
+                "Update pipelines/vnext/run_stage.py and train_stage.py\n"
+                "EOF"
+            )
+            non_heavy_cmds = (
+                "git add pipelines/vnext/run_stage.py",
+                "git commit -m 'fix pipelines/vnext/run_stage.py and train_stage.py'",
+                heredoc_git,
+                "gh pr create --title 'pipelines/vnext/run_stage.py' --body 'train_stage.py'",
+                "ls -la pipelines/vnext/run_stage.py",
+                "stat pipelines/vnext/run_stage.py",
+                "wc -l pipelines/vnext/run_stage.py",
+                "rg run_stage pipelines/vnext/run_stage.py",
+                "grep -n train_stage.py pipelines/vnext/run_stage.py",
+                "egrep 'run_stage|train_stage.py' pipelines/vnext/run_stage.py",
+                "fgrep train_stage.py pipelines/vnext/run_stage.py",
+                "cat pipelines/vnext/run_stage.py",
+                "head -n 20 pipelines/vnext/run_stage.py",
+                "tail -n 20 pipelines/vnext/run_stage.py",
+                "echo 'python3 pipelines/vnext/run_stage.py train_stage.py'",
+                "printf '%s\\n' pipelines/vnext/run_stage.py train_stage.py",
+                "command -v pipelines/vnext/run_stage.py",
+                "command -V train_stage.py",
+                "pytest tests/test_run_stage.py pipelines/vnext/run_stage.py",
+                "py.test tests/test_train_stage.py",
+                "python3 -m pytest pipelines/vnext/run_stage.py",
+                "python3 -m unittest tests/test_train_stage.py",
+                "python3 -m py_compile pipelines/vnext/run_stage.py train_stage.py",
+                "python3 -m compileall pipelines/vnext/run_stage.py",
+                "python3 -m mypy pipelines/vnext/run_stage.py",
+                "python3 -m ruff check pipelines/vnext/run_stage.py",
+                "mypy pipelines/vnext/run_stage.py train_stage.py",
+                "ruff check pipelines/vnext/run_stage.py train_stage.py",
+                "uvx --offline ruff check pipelines/vnext/run_stage.py train_stage.py",
+                "uv tool run ruff check pipelines/vnext/run_stage.py",
+                "ast-merge-gate pipelines/vnext/run_stage.py",
+                "python3 -m ast_merge_gate --base main",
+                "python3 scripts/helper.py --target pipelines/vnext/run_stage.py",
+                "execution-governor record-ratchet --status keep --note 'pipelines/vnext/run_stage.py train_stage.py'",
+                "execution-governor reserve status",
+                "execution-governor stamp-preflight -- python3 -m unittest -q",
+            )
+            for safe_cmd in non_heavy_cmds:
+                self.assertFalse(matches_heavy_command(safe_cmd, cfg), safe_cmd)
+                d_safe = explain_decision(agy_cmd_payload(safe_cmd, repo), now=t0)
+                self.assertNotEqual(d_safe.rule_id, "preflight.dirty_tree_denied", safe_cmd)
+
+            # Explicit heavy_command_patterns still match excluded non-passive head tokens (e.g. pytest),
+            # while passive inspection commands remain ignored.
+            pytest_cfg = HarnessConfig(heavy_command_patterns=("pytest",))
+            self.assertTrue(matches_heavy_command("pytest tests/test_a.py", pytest_cfg))
+            self.assertTrue(matches_heavy_command("python3 -m pytest tests/test_a.py", pytest_cfg))
+            self.assertFalse(matches_heavy_command("git commit -m 'run pytest'", pytest_cfg))
+
+            # Positive wrapped execution suite (including macOS /var vs /private/var symlink resolution).
+            abs_raw = str(repo / "pipelines" / "vnext" / "run_stage.py")
+            abs_resolved = str(repo.resolve() / "pipelines" / "vnext" / "run_stage.py")
+            heavy_cmds = (
+                "python3 pipelines/vnext/run_stage.py --units 4",
+                "python3 -u -X utf8 -P pipelines/vnext/run_stage.py --units 4",
+                "pypy3 -u pipelines/vnext/run_stage.py",
+                "python3 -- pipelines/vnext/run_stage.py --units 4",
+                "env -i FOO=1 nice -n 5 timeout -k 5s 60 uv run --offline --no-sync python3 -u -X utf8 pipelines/vnext/run_stage.py",
+                'env -S "FOO=1 python3 pipelines/vnext/run_stage.py" --units 2',
+                "stdbuf -oL caffeinate -dims python3 pipelines/vnext/run_stage.py",
+                "python3 -u -X utf8 -m pipelines.vnext.run_stage --units 4",
+                "python3 -m pkg.heavy_eval --units 4",
+                "uv run -m pipelines.vnext.run_stage --units 4",
+                "uv run --module=pkg.heavy_eval --units 4",
+                "uv run --script pipelines/vnext/run_stage.py --units 4",
+                "./pipelines/vnext/run_stage.py --units 4",
+                "execution-governor reserve run job -- python3 pipelines/vnext/run_stage.py | tee run.log",
+                'bash -c "python3 pipelines/vnext/run_stage.py"',
+                "(cd /tmp && python3 pipelines/vnext/run_stage.py)",
+                f"python3 {abs_raw} --units 4",
+                f"python3 {abs_resolved} --units 4",
+            )
+            for heavy_cmd in heavy_cmds:
+                self.assertTrue(matches_heavy_command(heavy_cmd, cfg), heavy_cmd)
+                d_heavy = explain_decision(agy_cmd_payload(heavy_cmd, repo), now=t0)
+                self.assertEqual(d_heavy.rule_id, "preflight.dirty_tree_denied", heavy_cmd)
 
 
 if __name__ == "__main__":

@@ -11,15 +11,16 @@ import shlex
 import sys
 import tempfile
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from execution_governor.config import HarnessConfig, parse_epoch_or_iso
-from execution_governor.preflight import matches_heavy_command
 
 _HEREDOC_OP_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_]+))")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_PYTHON_BIN_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_NICE_NUMERIC_ADJ_RE = re.compile(r"-[+-]?\d+")
 _REDIR_OP_RE = re.compile(r"^(?:\d+|&)?(?:>>?|<<?<?)$")
 _REDIR_SELF_RE = re.compile(r"^(?:\d*&?>&\d+|\d*<&\d+)$")
 _REDIR_ATTACHED_RE = re.compile(r"^(?:\d+|&)?(?:>>?|<<?<?).+$")
@@ -30,30 +31,63 @@ _PY_REPL_FLAGS: frozenset[str] = frozenset(
     {"-i", "-q", "-u", "-b", "-B", "-d", "-E", "-s", "-S", "-O", "-OO", "-v", "-I"}
 )
 _PY_STARTUP_FLAGS: frozenset[str] = frozenset(
-    {"-u", "-B", "-E", "-s", "-S", "-O", "-OO", "-q", "-I", "-v", "-b", "-d"}
+    {"-u", "-B", "-E", "-s", "-S", "-O", "-OO", "-q", "-I", "-v", "-b", "-d", "-i", "-P", "-x"}
 )
+_PY_SHORT_STARTUP_CHARS: frozenset[str] = frozenset("bBdEiIOqPsSuvx")
 _UV_RUN_VAL_FLAGS: frozenset[str] = frozenset(
     {
         "--project",
         "--directory",
         "--python",
+        "-p",
         "--with",
         "--with-editable",
         "--with-requirements",
         "--env-file",
+        "--extra",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--package",
+        "--index-url",
+        "--default-index",
+        "--extra-index-url",
+        "--find-links",
+        "--python-preference",
+        "--python-fetch",
+        "--cache-dir",
+        "--config-file",
+        "--index",
     }
 )
-_UV_RUN_VAL_PREFIXES: tuple[str, ...] = (
-    "--project=",
-    "--directory=",
-    "--python=",
-    "--with=",
-    "--with-editable=",
-    "--with-requirements=",
-    "--env-file=",
+_UV_RUN_VAL_PREFIXES: tuple[str, ...] = tuple(
+    f"{flag}=" for flag in sorted(_UV_RUN_VAL_FLAGS) if flag.startswith("--")
 )
 _UV_RUN_BOOL_FLAGS: frozenset[str] = frozenset(
-    {"--no-sync", "--quiet", "-q", "--frozen", "--isolated", "--offline", "--locked"}
+    {
+        "--no-sync",
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--frozen",
+        "--isolated",
+        "--offline",
+        "--locked",
+        "--no-project",
+        "--active",
+        "--exact",
+        "--no-dev",
+        "--all-extras",
+        "--all-groups",
+        "--no-cache",
+        "--no-env-file",
+        "--no-editable",
+        "--refresh",
+        "--reinstall",
+        "--gui-script",
+        "--show-resolution",
+    }
 )
 _HOOK_NON_BLOCKING_ARGS: frozenset[str] = frozenset(
     {
@@ -77,6 +111,7 @@ _PY_TERMINAL_OPT_TOKENS: frozenset[str] = frozenset(
 _COMPOUND_KEYWORDS: frozenset[str] = frozenset(
     {"do", "then", "else", "elif", "time", "command", "builtin", "!", "exec"}
 )
+_PLAIN_COMPOUND_KEYWORDS: frozenset[str] = frozenset({"do", "then", "else", "elif", "builtin", "!"})
 _RATCHET_ENV_VAR = "EXECUTION_GOVERNOR_ALLOW_RATCHET"
 _FALSY_RATCHET_ENV_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 _SHELL_DECLARATION_BUILTINS: frozenset[str] = frozenset(
@@ -86,16 +121,99 @@ _SUBSHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh", 
 _ENV_VAL_FLAGS: frozenset[str] = frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"})
 _TIMEOUT_VAL_FLAGS: frozenset[str] = frozenset({"-k", "--kill-after", "-s", "--signal"})
 _UVX_VAL_FLAGS: frozenset[str] = frozenset(
-    {"--from", "--python", "--with", "--with-editable", "--with-requirements", "--index-url"}
+    {
+        "--from",
+        "--python",
+        "-p",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--index-url",
+        "--default-index",
+        "--extra-index-url",
+        "--find-links",
+        "--python-preference",
+        "--python-fetch",
+        "--cache-dir",
+        "--config-file",
+        "--index",
+    }
 )
-_UVX_VAL_PREFIXES: tuple[str, ...] = (
-    "--from=",
-    "--python=",
-    "--with=",
-    "--with-editable=",
-    "--with-requirements=",
-    "--index-url=",
+_UVX_VAL_PREFIXES: tuple[str, ...] = tuple(
+    f"{flag}=" for flag in sorted(_UVX_VAL_FLAGS) if flag.startswith("--")
 )
+
+NON_HEAVY_ENTRYPOINT_BINARIES: frozenset[str] = frozenset(
+    {
+        "git",
+        "gh",
+        "ls",
+        "stat",
+        "wc",
+        "rg",
+        "grep",
+        "egrep",
+        "fgrep",
+        "cat",
+        "head",
+        "tail",
+        "pytest",
+        "py.test",
+        "unittest",
+        "py_compile",
+        "compileall",
+        "mypy",
+        "ruff",
+        "ast-merge-gate",
+        "ast_merge_gate",
+    }
+)
+NON_HEAVY_PYTHON_MODULES: frozenset[str] = frozenset(
+    {
+        "pytest",
+        "unittest",
+        "py_compile",
+        "compileall",
+        "mypy",
+        "ruff",
+        "ast_merge_gate",
+    }
+)
+PASSIVE_INSPECTION_BINARIES: frozenset[str] = frozenset(
+    {
+        "git",
+        "gh",
+        "ls",
+        "stat",
+        "wc",
+        "rg",
+        "grep",
+        "egrep",
+        "fgrep",
+        "cat",
+        "head",
+        "tail",
+        "echo",
+        "printf",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SegmentEntrypoint:
+    """Parsed execution entrypoint for a single shell pipeline stage."""
+
+    stage_text: str
+    head_binary: str
+    head_tokens: tuple[str, ...]
+    script_entrypoint: str | None = None
+    module_entrypoint: str | None = None
+    is_excluded: bool = False
+    is_passive: bool = False
+    is_governor_admin: bool = False
+    used_reserve_run: bool = False
+    used_uv_run: bool = False
+    is_inline_python: bool = False
 _RATCHET_ENV_DENY_REASON = (
     "Execution Governor [ratchet.self_override_denied]: Agent shell command attempts to set "
     "`EXECUTION_GOVERNOR_ALLOW_RATCHET` without explicit human `[allow-ratchet]` authorization "
@@ -770,110 +888,852 @@ def _tokenize_clause(clause: str) -> list[str]:
     return tokenize_shell_words(clause)
 
 
+def _norm_bin_name(token: str) -> str:
+    clean = token.strip("\"'")
+    base = Path(clean.replace("\\", "/")).name.lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _consume_python_startup_flags(tokens: Sequence[str], start: int) -> int:
+    i = start
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i].strip("\"'")
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            i += 2
+            continue
+        if (tok.startswith(("-W", "-X")) and len(tok) > 2) or tok.startswith("--check-hash-based-pycs="):
+            i += 1
+            continue
+        if tok in _PY_STARTUP_FLAGS:
+            i += 1
+            continue
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 1
+            and set(tok[1:]) <= _PY_SHORT_STARTUP_CHARS
+        ):
+            i += 1
+            continue
+        break
+    return i
+
+
+def _unquoted_pair_state(text: str, open_ch: str, close_ch: str) -> tuple[bool, bool, bool]:
+    in_s = False
+    in_d = False
+    esc = False
+    depth = 0
+    min_depth = 0
+    wraps_whole = bool(text) and text[0] == open_ch and text[-1] == close_ch
+    for idx, ch in enumerate(text):
+        if esc:
+            esc = False
+            continue
+        if not in_s and ch == "\\":
+            esc = True
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+            continue
+        if not in_s and ch == '"':
+            in_d = not in_d
+            continue
+        if in_s or in_d:
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth < min_depth:
+                min_depth = depth
+        if wraps_whole and idx < len(text) - 1 and depth <= 0:
+            wraps_whole = False
+    if wraps_whole and (depth != 0 or in_s or in_d):
+        wraps_whole = False
+    unmatched_open_start = bool(text) and text[0] == open_ch and depth > 0
+    unmatched_close_end = (
+        bool(text)
+        and not in_s
+        and not in_d
+        and text[-1] == close_ch
+        and (depth < 0 or min_depth < 0)
+    )
+    return wraps_whole, unmatched_open_start, unmatched_close_end
+
+
+def _strip_outer_grouping(text: str) -> str:
+    cur = text.strip()
+    while cur:
+        changed = False
+        wraps_p, open_p, close_p = _unquoted_pair_state(cur, "(", ")")
+        if wraps_p:
+            cur = cur[1:-1].strip()
+            changed = True
+        elif open_p:
+            cur = cur[1:].strip()
+            changed = True
+        elif close_p:
+            cur = cur[:-1].strip()
+            changed = True
+
+        if cur:
+            brace_open_ok = cur[0] == "{" and (len(cur) == 1 or cur[1].isspace())
+            brace_close_ok = cur[-1] == "}" and (len(cur) == 1 or cur[-2].isspace() or cur[-2] == ";")
+            wraps_b, open_b, close_b = _unquoted_pair_state(cur, "{", "}")
+            if wraps_b and brace_open_ok and brace_close_ok:
+                cur = cur[1:-1].strip()
+                changed = True
+            elif open_b and brace_open_ok:
+                cur = cur[1:].strip()
+                changed = True
+            elif close_b and brace_close_ok:
+                cur = cur[:-1].strip()
+                changed = True
+        if not changed:
+            break
+    return cur
+
+
+def _parse_reserve_run_split(tokens: list[str]) -> tuple[list[str], list[str]] | None:
+    if not tokens:
+        return None
+    clean = [t.strip("\"'") for t in tokens]
+    if not clean:
+        return None
+
+    start_after_run: int | None = None
+    base0_norm = _norm_bin_name(clean[0])
+    if base0_norm in ("execution-governor", "execution_governor", "governor_hook.py"):
+        if len(clean) >= 3 and clean[1] == "reserve" and clean[2] == "run":
+            start_after_run = 3
+    elif base0_norm.endswith("heavy_reservation.py"):
+        if len(clean) >= 2 and clean[1] == "run":
+            start_after_run = 2
+    elif _is_python_bin(clean[0]):
+        i = _consume_python_startup_flags(clean, 1)
+        if i < len(clean):
+            tok = clean[i]
+            if tok == "-m" and i + 1 < len(clean):
+                mod = clean[i + 1].lower()
+                if (
+                    mod in ("execution_governor", "execution_governor.cli")
+                    and i + 3 < len(clean)
+                    and clean[i + 2] == "reserve"
+                    and clean[i + 3] == "run"
+                ):
+                    start_after_run = i + 4
+            elif tok.startswith("-m") and len(tok) > 2:
+                mod = tok[2:].lower()
+                if (
+                    mod in ("execution_governor", "execution_governor.cli")
+                    and i + 2 < len(clean)
+                    and clean[i + 1] == "reserve"
+                    and clean[i + 2] == "run"
+                ):
+                    start_after_run = i + 3
+            else:
+                j = i + 1 if tok == "--" else i
+                if j < len(clean):
+                    script_name = Path(clean[j].replace("\\", "/")).name.lower()
+                    if (
+                        script_name == "governor_hook.py"
+                        and j + 2 < len(clean)
+                        and clean[j + 1] == "reserve"
+                        and clean[j + 2] == "run"
+                    ):
+                        start_after_run = j + 3
+                    elif (
+                        script_name.endswith("heavy_reservation.py")
+                        and j + 1 < len(clean)
+                        and clean[j + 1] == "run"
+                    ):
+                        start_after_run = j + 2
+
+    if start_after_run is None:
+        return None
+
+    try:
+        sep_idx = clean.index("--", start_after_run)
+    except ValueError:
+        return clean[start_after_run:], []
+    return clean[start_after_run:sep_idx], tokens[sep_idx + 1 :]
+
+
 def _unwrap_reserve_run(tokens: list[str]) -> list[str] | None:
-    if not tokens or "--" not in tokens:
+    parsed = _parse_reserve_run_split(tokens)
+    if parsed is None or not parsed[1]:
         return None
-    sep_idx = tokens.index("--")
-    if sep_idx + 1 >= len(tokens):
-        return None
-    head = [t.strip("\"'") for t in tokens[:sep_idx]]
-    base0 = Path(head[0].replace("\\", "/")).name.lower()
-    if base0 in ("execution-governor", "execution_governor", "governor_hook.py"):
-        if "reserve" in head[1:] and "run" in head[1:]:
-            return tokens[sep_idx + 1 :]
-        return None
-    if base0 == "heavy_reservation.py":
-        if "run" in head[1:]:
-            return tokens[sep_idx + 1 :]
-        return None
-    if _is_python_bin(head[0]):
-        i = 1
-        while i < len(head):
-            tok = head[i]
-            if tok in ("-W", "-X"):
-                i += 2
-                continue
-            if tok.startswith(("-W", "-X")) and len(tok) > 2:
-                i += 1
-                continue
-            if tok in _PY_STARTUP_FLAGS:
-                i += 1
-                continue
-            if tok == "-m" and i + 1 < len(head):
-                mod = head[i + 1].lower()
-                rem = head[i + 2 :]
-                if mod in ("execution_governor", "execution_governor.cli") and "reserve" in rem and "run" in rem:
-                    return tokens[sep_idx + 1 :]
-                return None
-            script_name = Path(tok.replace("\\", "/")).name.lower()
-            rem = head[i + 1 :]
-            if script_name == "governor_hook.py" and "reserve" in rem and "run" in rem:
-                return tokens[sep_idx + 1 :]
-            if script_name == "heavy_reservation.py" and "run" in rem:
-                return tokens[sep_idx + 1 :]
-            return None
-    return None
+    return parsed[1]
 
 
-def unwrap_runner_tokens(tokens: list[str]) -> tuple[list[str], bool]:
-    """Iteratively unwrap env/keywords, `uv run [--flags]`, and `reserve run ... --` wrappers.
+def _unwrap_uvx_tool_tokens(tokens: list[str], start: int) -> list[str]:
+    j = start
+    n = len(tokens)
+    while j < n:
+        utok = tokens[j].strip("\"'")
+        if utok == "--":
+            j += 1
+            break
+        if utok in _UVX_VAL_FLAGS:
+            j += 2
+            continue
+        if utok.startswith(_UVX_VAL_PREFIXES) or utok.startswith("-"):
+            j += 1
+            continue
+        break
+    rem = list(tokens[j:])
+    if rem:
+        head = rem[0].strip("\"'")
+        if "/" not in head and "\\" not in head and "@" in head:
+            tool_name = head.split("@", 1)[0]
+            if tool_name:
+                rem[0] = tool_name
+    return rem
 
-    Returns `(inner_tokens, saw_uv_run)`.
+
+def _unwrap_execution_wrappers(tokens: list[str]) -> tuple[list[str], bool, bool, bool]:
+    """Iteratively unwrap transparent execution wrappers.
+
+    Returns `(inner_tokens, used_reserve_run, used_uv_run, is_command_lookup)`.
     """
     cur = list(tokens)
-    saw_uv_run = False
-    while cur:
+    used_reserve_run = False
+    used_uv_run = False
+    steps = 0
+    while cur and steps < 32:
+        steps += 1
         prev = cur
-        # Strip leading compound keywords, `env`, and `KEY=VAL` assignments.
-        i = 0
-        while i < len(cur):
-            tok = cur[i].strip("\"'")
-            if tok in _COMPOUND_KEYWORDS or tok == "env" or _ENV_ASSIGN_RE.match(tok):
-                i += 1
-                continue
-            break
-        cur = cur[i:]
-        if not cur:
-            break
+        tok = cur[0].strip("\"'")
+        if not tok:
+            cur = cur[1:]
+            continue
+        if tok in _PLAIN_COMPOUND_KEYWORDS or _ENV_ASSIGN_RE.match(tok):
+            cur = cur[1:]
+            continue
 
-        # Unwrap `uv run [--flags] [--] <inner...>`.
-        if Path(cur[0].strip("\"'").replace("\\", "/")).name.lower() == "uv" and len(cur) >= 2 and cur[1].strip("\"'") == "run":
-            saw_uv_run = True
-            j = 2
+        base_norm = _norm_bin_name(tok)
+        if base_norm == "exec":
+            j = 1
             while j < len(cur):
-                utok = cur[j].strip("\"'")
-                if utok == "--":
+                etok = cur[j].strip("\"'")
+                if etok == "--":
                     j += 1
                     break
-                if utok in _UV_RUN_BOOL_FLAGS:
-                    j += 1
-                    continue
-                if utok in _UV_RUN_VAL_FLAGS:
+                if etok == "-a":
                     j += 2
                     continue
-                if utok.startswith(_UV_RUN_VAL_PREFIXES):
+                if etok.startswith("-"):
                     j += 1
                     continue
                 break
             cur = cur[j:]
             continue
 
-        # Unwrap `reserve run [opts] -- <child...>`.
+        if base_norm == "command":
+            j = 1
+            is_lookup = False
+            while j < len(cur):
+                ctok = cur[j].strip("\"'")
+                if ctok == "--":
+                    j += 1
+                    break
+                if ctok.startswith("-") and not ctok.startswith("--") and len(ctok) > 1:
+                    if "v" in ctok[1:] or "V" in ctok[1:]:
+                        is_lookup = True
+                    j += 1
+                    continue
+                break
+            if is_lookup:
+                return cur, used_reserve_run, used_uv_run, True
+            cur = cur[j:]
+            continue
+
+        if base_norm == "env":
+            rest = list(cur[1:])
+            j = 0
+            split_steps = 0
+            while j < len(rest):
+                etok = rest[j].strip("\"'")
+                if etok == "--":
+                    j += 1
+                    break
+                if etok in _ENV_VAL_FLAGS:
+                    j += 2
+                    continue
+                if etok.startswith(("--unset=", "--chdir=", "--argv0=")):
+                    j += 1
+                    continue
+                if etok in ("-S", "--split-string") and j + 1 < len(rest) and split_steps < 4:
+                    split_steps += 1
+                    expanded = tokenize_shell_words(rest[j + 1])
+                    rest = expanded + rest[j + 2 :]
+                    j = 0
+                    continue
+                if etok.startswith("--split-string=") and split_steps < 4:
+                    split_steps += 1
+                    expanded = tokenize_shell_words(etok.split("=", 1)[1])
+                    rest = expanded + rest[j + 1 :]
+                    j = 0
+                    continue
+                if etok.startswith("-S") and len(etok) > 2 and split_steps < 4:
+                    split_steps += 1
+                    expanded = tokenize_shell_words(etok[2:])
+                    rest = expanded + rest[j + 1 :]
+                    j = 0
+                    continue
+                if etok.startswith("-"):
+                    j += 1
+                    continue
+                if _ENV_ASSIGN_RE.match(etok):
+                    j += 1
+                    continue
+                break
+            cur = rest[j:]
+            continue
+
+        if base_norm == "time":
+            j = 1
+            while j < len(cur):
+                ttok = cur[j].strip("\"'")
+                if ttok == "--":
+                    j += 1
+                    break
+                if ttok in ("-f", "--format", "-o", "--output"):
+                    j += 2
+                    continue
+                if ttok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            cur = cur[j:]
+            continue
+
+        if base_norm == "nice":
+            j = 1
+            while j < len(cur):
+                ntok = cur[j].strip("\"'")
+                if ntok == "--":
+                    j += 1
+                    break
+                if ntok in ("-n", "--adjustment"):
+                    j += 2
+                    continue
+                if ntok.startswith("--adjustment=") or (ntok.startswith("-n") and len(ntok) > 2):
+                    j += 1
+                    continue
+                if _NICE_NUMERIC_ADJ_RE.fullmatch(ntok):
+                    j += 1
+                    continue
+                break
+            cur = cur[j:]
+            continue
+
+        if base_norm == "timeout":
+            j = 1
+            while j < len(cur):
+                ttok = cur[j].strip("\"'")
+                if ttok == "--":
+                    j += 1
+                    break
+                if ttok in _TIMEOUT_VAL_FLAGS:
+                    j += 2
+                    continue
+                if ttok.startswith(("--kill-after=", "--signal=", "-k", "-s")) and len(ttok) > 2:
+                    j += 1
+                    continue
+                if ttok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if j < len(cur):
+                j += 1
+            cur = cur[j:]
+            continue
+
+        if base_norm == "nohup":
+            j = 1
+            if j < len(cur) and cur[j].strip("\"'") == "--":
+                j += 1
+            cur = cur[j:]
+            continue
+
+        if base_norm == "setsid":
+            j = 1
+            while j < len(cur):
+                stok = cur[j].strip("\"'")
+                if stok == "--":
+                    j += 1
+                    break
+                if stok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            cur = cur[j:]
+            continue
+
+        if base_norm == "stdbuf":
+            j = 1
+            while j < len(cur):
+                stok = cur[j].strip("\"'")
+                if stok == "--":
+                    j += 1
+                    break
+                if stok in ("-i", "--input", "-o", "--output", "-e", "--error"):
+                    j += 2
+                    continue
+                if stok.startswith(("-i", "-o", "-e", "--input=", "--output=", "--error=")):
+                    j += 1
+                    continue
+                break
+            cur = cur[j:]
+            continue
+
+        if base_norm == "caffeinate":
+            j = 1
+            while j < len(cur):
+                ctok = cur[j].strip("\"'")
+                if ctok == "--":
+                    j += 1
+                    break
+                if ctok in ("-t", "-w"):
+                    j += 2
+                    continue
+                if ctok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            cur = cur[j:]
+            continue
+
+        if base_norm == "uv" and len(cur) >= 2 and cur[1].strip("\"'") == "run":
+            used_uv_run = True
+            j = 2
+            uv_module_mode = False
+            uv_script_mode = False
+            uv_inline_target: tuple[str, str] | None = None
+            while j < len(cur):
+                utok = cur[j].strip("\"'")
+                if utok == "--":
+                    j += 1
+                    break
+                if utok in ("-m", "--module"):
+                    uv_module_mode = True
+                    j += 1
+                    continue
+                if utok.startswith("--module="):
+                    uv_inline_target = ("module", utok.split("=", 1)[1])
+                    j += 1
+                    continue
+                if utok in ("-s", "--script"):
+                    uv_script_mode = True
+                    j += 1
+                    continue
+                if utok.startswith("--script="):
+                    uv_inline_target = ("script", utok.split("=", 1)[1])
+                    j += 1
+                    continue
+                if utok in _UV_RUN_BOOL_FLAGS:
+                    j += 1
+                    continue
+                if utok in _UV_RUN_VAL_FLAGS:
+                    j += 2
+                    continue
+                if utok.startswith(_UV_RUN_VAL_PREFIXES) or (utok.startswith("--") and "=" in utok):
+                    j += 1
+                    continue
+                break
+            rem = cur[j:]
+            if uv_inline_target is not None:
+                kind, target = uv_inline_target
+                cur = ["python", "-m", target, *rem] if kind == "module" else ["python", target, *rem]
+            elif uv_module_mode and rem:
+                cur = ["python", "-m", *rem]
+            elif uv_script_mode and rem:
+                cur = ["python", *rem]
+            else:
+                cur = rem
+            continue
+
+        if (
+            base_norm == "uv"
+            and len(cur) >= 3
+            and cur[1].strip("\"'") == "tool"
+            and cur[2].strip("\"'") == "run"
+        ):
+            cur = _unwrap_uvx_tool_tokens(cur, 3)
+            continue
+
+        if base_norm == "uvx":
+            cur = _unwrap_uvx_tool_tokens(cur, 1)
+            continue
+
+        if base_norm in ("poetry", "pipenv") and len(cur) >= 2 and cur[1].strip("\"'") == "run":
+            cur = cur[2:]
+            continue
+
         unwrapped = _unwrap_reserve_run(cur)
         if unwrapped is not None:
+            used_reserve_run = True
             cur = unwrapped
             continue
 
         if cur == prev:
             break
-    return cur, saw_uv_run
+
+    return cur, used_reserve_run, used_uv_run, False
+
+
+def unwrap_runner_tokens(tokens: list[str]) -> tuple[list[str], bool]:
+    """Iteratively unwrap env/wrapper runners, `uv run [--flags]`, and `reserve run ... --` wrappers.
+
+    Returns `(inner_tokens, saw_uv_run)`.
+    """
+    inner, _used_reserve, saw_uv_run, _is_lookup = _unwrap_execution_wrappers(tokens)
+    return inner, saw_uv_run
+
+
+def _classify_governor_admin(clean: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
+    if not clean:
+        return None
+    base0_norm = _norm_bin_name(clean[0])
+    if base0_norm in ("execution-governor", "execution_governor", "governor_hook.py") or base0_norm.endswith(
+        "heavy_reservation.py"
+    ):
+        head = [clean[0]]
+        if len(clean) >= 2 and not clean[1].startswith("-"):
+            head.append(clean[1])
+            if clean[1] == "reserve" and len(clean) >= 3 and not clean[2].startswith("-"):
+                head.append(clean[2])
+        return base0_norm, tuple(head)
+    if _is_python_bin(clean[0]):
+        i = _consume_python_startup_flags(clean, 1)
+        if i < len(clean):
+            tok = clean[i]
+            mod = ""
+            next_idx = i + 1
+            if tok == "-m" and i + 1 < len(clean):
+                mod = clean[i + 1].lower()
+                next_idx = i + 2
+            elif tok.startswith("-m") and len(tok) > 2:
+                mod = tok[2:].lower()
+                next_idx = i + 1
+            if mod == "execution_governor" or mod.startswith("execution_governor."):
+                head = [clean[0], "-m", mod]
+                if next_idx < len(clean) and not clean[next_idx].startswith("-"):
+                    head.append(clean[next_idx])
+                    if (
+                        clean[next_idx] == "reserve"
+                        and next_idx + 1 < len(clean)
+                        and not clean[next_idx + 1].startswith("-")
+                    ):
+                        head.append(clean[next_idx + 1])
+                return mod, tuple(head)
+            j = i + 1 if tok == "--" else i
+            if j < len(clean):
+                script_name = Path(clean[j].replace("\\", "/")).name.lower()
+                if script_name == "governor_hook.py" or script_name.endswith("heavy_reservation.py"):
+                    head = [clean[0], clean[j]]
+                    if j + 1 < len(clean) and not clean[j + 1].startswith("-"):
+                        head.append(clean[j + 1])
+                        if (
+                            clean[j + 1] == "reserve"
+                            and j + 2 < len(clean)
+                            and not clean[j + 2].startswith("-")
+                        ):
+                            head.append(clean[j + 2])
+                    return script_name, tuple(head)
+    return None
+
+
+def _extract_subshell_c_and_script(tokens: Sequence[str]) -> tuple[str | None, str | None]:
+    """Return `(inline_c_cmd, positional_script)` for `sh|bash|zsh ...` invocations."""
+    j = 1
+    n = len(tokens)
+    while j < n:
+        st = tokens[j].strip("\"'")
+        if st == "--":
+            j += 1
+            break
+        if st in ("-o", "+o", "-O", "+O") and j + 1 < n:
+            j += 2
+            continue
+        if st.startswith("-") and not st.startswith("--") and "c" in st[1:]:
+            if j + 1 < n:
+                return tokens[j + 1], None
+            return None, None
+        if st.startswith(("-", "+")):
+            j += 1
+            continue
+        break
+    if j < n:
+        cand = tokens[j].strip("\"'")
+        if cand and cand != "-":
+            return None, cand
+    return None, None
+
+
+def _classify_stage_entrypoint(
+    stage_text: str,
+    inner: list[str],
+    *,
+    used_reserve_run: bool,
+    used_uv_run: bool,
+    is_command_lookup: bool,
+) -> SegmentEntrypoint | None:
+    if not inner:
+        return None
+    clean = [t.strip("\"'") for t in inner]
+    if not clean or not clean[0] or clean[0].startswith("#"):
+        return None
+
+    if is_command_lookup:
+        lookup_head = tuple(clean[:2]) if len(clean) >= 2 else (clean[0],)
+        return SegmentEntrypoint(
+            stage_text=stage_text,
+            head_binary="command",
+            head_tokens=lookup_head,
+            is_excluded=True,
+            is_passive=True,
+            used_reserve_run=used_reserve_run,
+            used_uv_run=used_uv_run,
+        )
+
+    admin_match = _classify_governor_admin(clean)
+    if admin_match is not None:
+        admin_bin, admin_head = admin_match
+        return SegmentEntrypoint(
+            stage_text=stage_text,
+            head_binary=admin_bin,
+            head_tokens=admin_head,
+            is_excluded=True,
+            is_passive=False,
+            is_governor_admin=True,
+            used_reserve_run=used_reserve_run,
+            used_uv_run=used_uv_run,
+        )
+
+    head_norm = _norm_bin_name(clean[0])
+    is_passive = head_norm in PASSIVE_INSPECTION_BINARIES
+    if head_norm in NON_HEAVY_ENTRYPOINT_BINARIES or is_passive:
+        return SegmentEntrypoint(
+            stage_text=stage_text,
+            head_binary=head_norm,
+            head_tokens=(clean[0],),
+            is_excluded=True,
+            is_passive=is_passive,
+            used_reserve_run=used_reserve_run,
+            used_uv_run=used_uv_run,
+        )
+
+    if _is_python_bin(clean[0]):
+        i = _consume_python_startup_flags(clean, 1)
+        if i >= len(clean):
+            return SegmentEntrypoint(
+                stage_text=stage_text,
+                head_binary=head_norm,
+                head_tokens=(clean[0],),
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+            )
+        tok = clean[i]
+        is_short_c = (
+            tok == "-c"
+            or (tok.startswith("-c") and len(tok) > 2)
+            or (
+                tok.startswith("-")
+                and not tok.startswith("--")
+                and tok.endswith("c")
+                and set(tok[1:-1]) <= _PY_SHORT_STARTUP_CHARS
+            )
+        )
+        if is_short_c:
+            return SegmentEntrypoint(
+                stage_text=stage_text,
+                head_binary=head_norm,
+                head_tokens=(clean[0], "-c"),
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+                is_inline_python=True,
+            )
+
+        mod: str | None = None
+        if tok == "-m" and i + 1 < len(clean):
+            mod = clean[i + 1]
+        elif tok.startswith("-m") and len(tok) > 2:
+            mod = tok[2:]
+        elif (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and tok.endswith("m")
+            and set(tok[1:-1]) <= _PY_SHORT_STARTUP_CHARS
+            and i + 1 < len(clean)
+        ):
+            mod = clean[i + 1]
+        if mod is not None:
+            mod_low = mod.lower()
+            mod_top = mod_low.split(".", 1)[0]
+            if mod_low in NON_HEAVY_PYTHON_MODULES or mod_top in NON_HEAVY_PYTHON_MODULES:
+                return SegmentEntrypoint(
+                    stage_text=stage_text,
+                    head_binary=head_norm,
+                    head_tokens=(clean[0], "-m", mod),
+                    is_excluded=True,
+                    used_reserve_run=used_reserve_run,
+                    used_uv_run=used_uv_run,
+                )
+            return SegmentEntrypoint(
+                stage_text=stage_text,
+                head_binary=head_norm,
+                head_tokens=(clean[0], "-m", mod),
+                module_entrypoint=mod,
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+            )
+
+        if tok in ("-V", "--version", "-h", "--help", "-"):
+            return SegmentEntrypoint(
+                stage_text=stage_text,
+                head_binary=head_norm,
+                head_tokens=(clean[0], tok),
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+            )
+
+        script_idx = i + 1 if tok == "--" else i
+        if script_idx < len(clean) and clean[script_idx] != "-":
+            script_tok = clean[script_idx]
+            script_base = _norm_bin_name(script_tok)
+            if script_base in NON_HEAVY_ENTRYPOINT_BINARIES:
+                return SegmentEntrypoint(
+                    stage_text=stage_text,
+                    head_binary=script_base,
+                    head_tokens=(clean[0], script_tok),
+                    is_excluded=True,
+                    is_passive=script_base in PASSIVE_INSPECTION_BINARIES,
+                    used_reserve_run=used_reserve_run,
+                    used_uv_run=used_uv_run,
+                )
+            return SegmentEntrypoint(
+                stage_text=stage_text,
+                head_binary=head_norm,
+                head_tokens=(clean[0], script_tok),
+                script_entrypoint=script_tok,
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+            )
+        return SegmentEntrypoint(
+            stage_text=stage_text,
+            head_binary=head_norm,
+            head_tokens=(clean[0],),
+            used_reserve_run=used_reserve_run,
+            used_uv_run=used_uv_run,
+        )
+
+    if head_norm in _SUBSHELL_BINS:
+        _, sub_script = _extract_subshell_c_and_script(inner)
+        if sub_script is not None:
+            return SegmentEntrypoint(
+                stage_text=stage_text,
+                head_binary=head_norm,
+                head_tokens=(clean[0], sub_script),
+                script_entrypoint=sub_script,
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+            )
+        return SegmentEntrypoint(
+            stage_text=stage_text,
+            head_binary=head_norm,
+            head_tokens=(clean[0],),
+            used_reserve_run=used_reserve_run,
+            used_uv_run=used_uv_run,
+        )
+
+    return SegmentEntrypoint(
+        stage_text=stage_text,
+        head_binary=head_norm,
+        head_tokens=(clean[0],),
+        script_entrypoint=clean[0],
+        used_reserve_run=used_reserve_run,
+        used_uv_run=used_uv_run,
+    )
+
+
+def _extract_entrypoints_from_src(shell_src: str, *, _depth: int = 0) -> list[SegmentEntrypoint]:
+    results: list[SegmentEntrypoint] = []
+    for segment in _split_shell_segments(shell_src):
+        for raw_stage in _split_pipeline_stages(segment):
+            stage = _strip_outer_grouping(raw_stage)
+            if not stage or stage.lstrip().startswith("#"):
+                continue
+            raw_tokens = tokenize_shell_words(stage)
+            toks = _strip_redirections(raw_tokens)
+            inner, used_reserve_run, used_uv_run, is_command_lookup = _unwrap_execution_wrappers(toks)
+            if not inner:
+                continue
+            head_norm = _norm_bin_name(inner[0])
+            if not is_command_lookup and head_norm in _SUBSHELL_BINS and _depth < 3:
+                sub_cmd, _ = _extract_subshell_c_and_script(inner)
+                if sub_cmd is not None:
+                    sub_src, _ = strip_heredoc_bodies(sub_cmd)
+                    sub_eps = _extract_entrypoints_from_src(sub_src, _depth=_depth + 1)
+                    for sub_ep in sub_eps:
+                        if used_reserve_run or used_uv_run:
+                            results.append(
+                                SegmentEntrypoint(
+                                    stage_text=sub_ep.stage_text,
+                                    head_binary=sub_ep.head_binary,
+                                    head_tokens=sub_ep.head_tokens,
+                                    script_entrypoint=sub_ep.script_entrypoint,
+                                    module_entrypoint=sub_ep.module_entrypoint,
+                                    is_excluded=sub_ep.is_excluded,
+                                    is_passive=sub_ep.is_passive,
+                                    is_governor_admin=sub_ep.is_governor_admin,
+                                    used_reserve_run=sub_ep.used_reserve_run or used_reserve_run,
+                                    used_uv_run=sub_ep.used_uv_run or used_uv_run,
+                                    is_inline_python=sub_ep.is_inline_python,
+                                )
+                            )
+                        else:
+                            results.append(sub_ep)
+                    continue
+            ep = _classify_stage_entrypoint(
+                stage,
+                inner,
+                used_reserve_run=used_reserve_run,
+                used_uv_run=used_uv_run,
+                is_command_lookup=is_command_lookup,
+            )
+            if ep is not None:
+                results.append(ep)
+    return results
+
+
+def extract_executed_entrypoints(cmd: str) -> list[SegmentEntrypoint]:
+    """Strip heredocs, split segments/stages, unwrap execution wrappers, and classify entrypoints."""
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not shell_src.strip():
+        return []
+    return _extract_entrypoints_from_src(shell_src, _depth=0)
+
+
+def is_excluded_non_heavy_command(cmd: str) -> bool:
+    """Return True when every executed stage in `cmd` is a non-heavy, passive, or governor admin command."""
+    entrypoints = extract_executed_entrypoints(cmd)
+    if not entrypoints:
+        return False
+    return all(ep.is_excluded or ep.is_passive or ep.is_governor_admin for ep in entrypoints)
 
 
 def is_python_command(shell_src: str) -> bool:
     """Return True if any shell clause invokes Python, pytest, or `uv run` (including inside `reserve run`)."""
     clauses, _ = _split_shell_clauses(shell_src)
     for cl in clauses:
-        toks, saw_uv_run = unwrap_runner_tokens(_tokenize_clause(cl))
+        cleaned_cl = _strip_outer_grouping(cl)
+        if not cleaned_cl:
+            continue
+        toks, saw_uv_run = unwrap_runner_tokens(_tokenize_clause(cleaned_cl))
         if saw_uv_run:
             return True
         if not toks:
@@ -967,21 +1827,7 @@ def _segment_has_stdout_redirect_or_quiet(segment: str) -> bool:
 
 def _segment_uses_lease_wrapper(segment: str) -> bool:
     """Return True when a command segment runs under an execution-governor reserve run lease."""
-    stages = _split_pipeline_stages(segment)
-    for stage in stages:
-        raw_tokens = tokenize_shell_words(stage)
-        toks = _strip_redirections(raw_tokens)
-        i = 0
-        while i < len(toks):
-            tok = toks[i].strip("\"'")
-            if tok in _COMPOUND_KEYWORDS or tok == "env" or _ENV_ASSIGN_RE.match(tok):
-                i += 1
-                continue
-            break
-        cur = toks[i:]
-        if _unwrap_reserve_run(cur) is not None:
-            return True
-    return False
+    return any(ep.used_reserve_run for ep in extract_executed_entrypoints(segment))
 
 
 def _is_truthy_ratchet_env_value(raw_val: str) -> bool:
@@ -999,57 +1845,7 @@ def _is_ratchet_env_assignment(tok: str) -> bool:
 
 
 def _extract_reserve_run_args(tokens: list[str]) -> tuple[list[str], list[str]] | None:
-    if not tokens:
-        return None
-    clean = [t.strip("\"'") for t in tokens]
-    sep_idx = clean.index("--") if "--" in clean else len(clean)
-    head = clean[:sep_idx]
-    tail = tokens[sep_idx + 1 :] if sep_idx < len(tokens) else []
-    if not head:
-        return None
-
-    base0 = Path(head[0].replace("\\", "/")).name.lower()
-    base0_norm = base0[:-4] if base0.endswith(".exe") else base0
-    if base0_norm in ("execution-governor", "execution_governor", "governor_hook.py"):
-        if len(head) >= 3 and head[1] == "reserve" and head[2] == "run":
-            return head[3:], tail
-        return None
-    if base0_norm == "heavy_reservation.py":
-        if len(head) >= 2 and head[1] == "run":
-            return head[2:], tail
-        return None
-    if _is_python_bin(head[0]):
-        i = 1
-        while i < len(head):
-            tok = head[i]
-            if tok in ("-W", "-X"):
-                i += 2
-                continue
-            if tok.startswith(("-W", "-X")) and len(tok) > 2:
-                i += 1
-                continue
-            if tok in _PY_STARTUP_FLAGS:
-                i += 1
-                continue
-            if tok == "-m" and i + 1 < len(head):
-                mod = head[i + 1].lower()
-                rem = head[i + 2 :]
-                if (
-                    mod in ("execution_governor", "execution_governor.cli")
-                    and len(rem) >= 2
-                    and rem[0] == "reserve"
-                    and rem[1] == "run"
-                ):
-                    return rem[2:], tail
-                return None
-            script_name = Path(tok.replace("\\", "/")).name.lower()
-            rem = head[i + 1 :]
-            if script_name == "governor_hook.py" and len(rem) >= 2 and rem[0] == "reserve" and rem[1] == "run":
-                return rem[2:], tail
-            if script_name == "heavy_reservation.py" and len(rem) >= 1 and rem[0] == "run":
-                return rem[1:], tail
-            return None
-    return None
+    return _parse_reserve_run_split(tokens)
 
 
 def _extract_record_ratchet_args(tokens: list[str]) -> list[str] | None:
@@ -1396,6 +2192,8 @@ def check_unleased_heavy_command(
     low_in = last_user_input.lower()
     if "[allow-unleased]" in low_in or "[bypass-governor]" in low_in:
         return None
+    from execution_governor.preflight import matches_heavy_command
+
     if not matches_heavy_command(cmd, cfg):
         return None
 
@@ -1403,13 +2201,19 @@ def check_unleased_heavy_command(
     segments = _split_shell_segments(shell_src)
     heavy_segments = [seg for seg in segments if matches_heavy_command(seg, cfg)]
     target_segments = heavy_segments if heavy_segments else ([shell_src] if shell_src.strip() else [])
+    deny_reason = (
+        "Execution Governor [lease.unleased_heavy_command_denied]: Heavy command is not "
+        "wrapped in a host CPU/RAM compute lease. Prefix the command with "
+        "`execution-governor reserve run <NAME> -- <CMD>` (or pass [allow-unleased])."
+    )
     for seg in target_segments:
-        if not _segment_uses_lease_wrapper(seg):
-            return (
-                "Execution Governor [lease.unleased_heavy_command_denied]: Heavy command is not "
-                "wrapped in a host CPU/RAM compute lease. Prefix the command with "
-                "`execution-governor reserve run <NAME> -- <CMD>` (or pass [allow-unleased])."
-            )
+        eps = extract_executed_entrypoints(seg)
+        heavy_eps = [ep for ep in eps if matches_heavy_command(ep.stage_text, cfg)]
+        if heavy_eps:
+            if any(not ep.used_reserve_run for ep in heavy_eps):
+                return deny_reason
+        elif not _segment_uses_lease_wrapper(seg):
+            return deny_reason
     return None
 
 
@@ -1417,6 +2221,8 @@ def check_unredirected_heavy_stdout(cmd: str, cfg: HarnessConfig) -> str | None:
     """Deny heavy commands lacking stdout file redirection (`>`, `>>`, `tee`) or quiet flags."""
     if not cfg.require_heavy_log_redirect:
         return None
+    from execution_governor.preflight import matches_heavy_command
+
     if not matches_heavy_command(cmd, cfg):
         return None
 
@@ -1443,7 +2249,11 @@ def check_forbid_force_flags(
     """Block configured blind rebuild flags on heavy commands unless `[allow-force-rebuild]` is present."""
     if "[allow-force-rebuild]" in last_user_input.lower():
         return None
-    if not cfg.forbid_force_flags or not matches_heavy_command(cmd, cfg):
+    if not cfg.forbid_force_flags:
+        return None
+    from execution_governor.preflight import matches_heavy_command
+
+    if not matches_heavy_command(cmd, cfg):
         return None
     forbid_set = {f.strip() for f in cfg.forbid_force_flags if f.strip()}
     shell_src, _ = strip_heredoc_bodies(cmd)

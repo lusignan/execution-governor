@@ -17,6 +17,8 @@ from typing import Any
 from execution_governor.config import HarnessConfig, load_swarm_budget
 from execution_governor.preflight import compute_tree_digest, matches_heavy_command
 from execution_governor.shell_safety import (
+    _split_shell_segments,
+    extract_executed_entrypoints,
     is_python_command,
     strip_heredoc_bodies,
     tokenize_shell_words,
@@ -51,9 +53,6 @@ _SPEC_BUDGET_RE = re.compile(
     re.IGNORECASE,
 )
 _PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
-_RESERVE_RUN_RE = re.compile(
-    r"\b(?:execution[-_]governor|heavy_reservation\.py|governor_hook\.py)\b[^\n]*\b(?:reserve\s+)?run\b"
-)
 _VERIFY_KEYWORDS: tuple[str, ...] = (
     "pytest",
     "unittest",
@@ -915,7 +914,12 @@ def check_swarm_budget(
     if budget is None:
         return None
     now_epoch = now_dt.timestamp()
-    is_heavy = matches_heavy_command(cmd, cfg) or bool(_RESERVE_RUN_RE.search(cmd))
+    entrypoints = extract_executed_entrypoints(cmd)
+    has_non_excluded_reserve = any(
+        ep.used_reserve_run and not (ep.is_excluded or ep.is_passive or ep.is_governor_admin)
+        for ep in entrypoints
+    )
+    is_heavy = matches_heavy_command(cmd, cfg) or has_non_excluded_reserve
 
     if budget.compute_cutoff_epoch is not None and is_heavy:
         if now_epoch > budget.compute_cutoff_epoch:
@@ -966,8 +970,7 @@ def _safe_nonneg_int(mapping: Mapping[str, Any], key: str) -> int:
 
 def is_reserve_run_command(cmd: str) -> bool:
     """Return True if shell command invokes `execution-governor reserve run` (or legacy wrapper)."""
-    shell_src, _ = strip_heredoc_bodies(cmd)
-    return bool(_RESERVE_RUN_RE.search(shell_src))
+    return any(ep.used_reserve_run for ep in extract_executed_entrypoints(cmd))
 
 
 def _clause_is_record_ratchet(clause: str) -> bool:
@@ -1210,14 +1213,23 @@ def record_post_tool_ratchet_run(
         return None
 
     pending_unrecorded = 0
-    for clause in _split_clauses_simple(shell_src):
-        if _clause_is_record_ratchet(clause):
+    for segment in _split_shell_segments(shell_src):
+        if _clause_is_record_ratchet(segment):
             pending_unrecorded = max(0, pending_unrecorded - 1)
             continue
-        if is_reserve_run_command(clause):
+        entrypoints = extract_executed_entrypoints(segment)
+        non_excluded = [
+            ep
+            for ep in entrypoints
+            if not (ep.is_excluded or ep.is_passive or ep.is_governor_admin)
+        ]
+        if not non_excluded:
+            continue
+        if any(ep.used_reserve_run for ep in non_excluded):
             # `reserve run` already incremented `unrecorded_heavy_runs` at launch.
             continue
-        if matches_heavy_command(clause, cfg) and not _clause_is_ratchet_exempt(clause, cfg):
+        heavy_stages = [ep.stage_text for ep in non_excluded if matches_heavy_command(ep.stage_text, cfg)]
+        if heavy_stages and not all(_clause_is_ratchet_exempt(st, cfg) for st in heavy_stages):
             pending_unrecorded += 1
 
     if pending_unrecorded <= 0:
@@ -1367,15 +1379,16 @@ def check_ratchet_stall(
 
     if not force_heavy:
         shell_src, _ = strip_heredoc_bodies(cmd)
-        if not (matches_heavy_command(cmd, cfg) or is_reserve_run_command(shell_src)):
+        heavy_stages: list[str] = []
+        for segment in _split_shell_segments(shell_src):
+            for ep in extract_executed_entrypoints(segment):
+                if ep.is_excluded or ep.is_passive or ep.is_governor_admin:
+                    continue
+                if ep.used_reserve_run or matches_heavy_command(ep.stage_text, cfg):
+                    heavy_stages.append(ep.stage_text)
+        if not heavy_stages:
             return None
-        clauses = _split_clauses_simple(shell_src)
-        heavy_clauses = [
-            cl for cl in clauses if matches_heavy_command(cl, cfg) or is_reserve_run_command(cl)
-        ]
-        if heavy_clauses and all(_clause_is_ratchet_exempt(cl, cfg) for cl in heavy_clauses):
-            return None
-        if not heavy_clauses and len(clauses) == 1 and _clause_is_ratchet_exempt(clauses[0], cfg):
+        if all(_clause_is_ratchet_exempt(st, cfg) for st in heavy_stages):
             return None
 
     state = read_ratchet_state(root)

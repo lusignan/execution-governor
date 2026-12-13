@@ -23,7 +23,12 @@ from tests.helpers import (
 # isort: split
 from execution_governor.adapters import explain_decision
 from execution_governor.config import discover_harness_config
-from execution_governor.shell_safety import check_unredirected_heavy_stdout, inject_required_env
+from execution_governor.shell_safety import (
+    check_unredirected_heavy_stdout,
+    extract_executed_entrypoints,
+    inject_required_env,
+    is_excluded_non_heavy_command,
+)
 
 
 class TestShellSafetyAndLoopBreaker(unittest.TestCase):
@@ -616,6 +621,118 @@ class TestShellSafetyAndLoopBreaker(unittest.TestCase):
                 d_ok.rule_id,
                 ("lease.unleased_heavy_command_denied", "heavy_cmd.unredirected_stdout"),
             )
+
+    def test_extract_executed_entrypoints_wrappers_and_lease_exclusions(self) -> None:
+        # Wrapper unwrapping: env -S, time, nice, timeout, nohup, setsid, stdbuf, caffeinate, uv run,
+        # reserve run (.exe, *heavy_reservation.py, -- before script), subshell -c, outer grouping.
+        eps_wrapped = extract_executed_entrypoints(
+            "time -p env -u PYTHONPATH -C /tmp nice -n 5 timeout -k 5s 120 "
+            "nohup setsid stdbuf -oL caffeinate -dims "
+            "uv run --offline --no-sync --with numpy python3 -u -X utf8 pipelines/run_fit.py --epochs 3"
+        )
+        self.assertEqual(len(eps_wrapped), 1)
+        self.assertEqual(eps_wrapped[0].script_entrypoint, "pipelines/run_fit.py")
+        self.assertTrue(eps_wrapped[0].used_uv_run)
+        self.assertFalse(eps_wrapped[0].is_excluded)
+
+        eps_res_exe = extract_executed_entrypoints(
+            "execution-governor.exe reserve run job1 -- python3 -m pipelines.run_fit --arg 1"
+        )
+        self.assertEqual(len(eps_res_exe), 1)
+        self.assertTrue(eps_res_exe[0].used_reserve_run)
+        self.assertEqual(eps_res_exe[0].module_entrypoint, "pipelines.run_fit")
+
+        eps_custom_res = extract_executed_entrypoints(
+            "python3 -u -X utf8 -- tools/custom_heavy_reservation.py run job2 -- ./pipelines/run_fit.py"
+        )
+        self.assertEqual(len(eps_custom_res), 1)
+        self.assertTrue(eps_custom_res[0].used_reserve_run)
+        self.assertEqual(eps_custom_res[0].script_entrypoint, "./pipelines/run_fit.py")
+
+        eps_nested_sh = extract_executed_entrypoints(
+            'execution-governor reserve run job3 -- bash -c "sh -c \'python3 pipelines/run_fit.py\'"'
+        )
+        self.assertEqual(len(eps_nested_sh), 1)
+        self.assertTrue(eps_nested_sh[0].used_reserve_run)
+        self.assertEqual(eps_nested_sh[0].script_entrypoint, "pipelines/run_fit.py")
+
+        eps_grouped = extract_executed_entrypoints(
+            "{ env -S 'FOO=1 python3 pipelines/run_fit.py'; }"
+        )
+        self.assertEqual(len(eps_grouped), 1)
+        self.assertEqual(eps_grouped[0].script_entrypoint, "pipelines/run_fit.py")
+
+        # command -v/-V is lookup (excluded + passive), whereas `command python3 ...` executes.
+        eps_lookup = extract_executed_entrypoints("command -v pipelines/run_fit.py")
+        self.assertEqual(len(eps_lookup), 1)
+        self.assertTrue(eps_lookup[0].is_excluded)
+        self.assertTrue(eps_lookup[0].is_passive)
+        eps_cmd_exec = extract_executed_entrypoints("command -p python3 pipelines/run_fit.py")
+        self.assertEqual(eps_cmd_exec[0].script_entrypoint, "pipelines/run_fit.py")
+        self.assertFalse(eps_cmd_exec[0].is_excluded)
+
+        # uvx version-pinned tool and non-heavy modules are excluded.
+        self.assertTrue(is_excluded_non_heavy_command("uvx --offline ruff@0.9 check pipelines/run_fit.py"))
+        self.assertTrue(is_excluded_non_heavy_command("uv run -m pytest tests/test_fit.py"))
+        self.assertTrue(is_excluded_non_heavy_command("git add pipelines/run_fit.py && git status"))
+        self.assertFalse(is_excluded_non_heavy_command("git status && python3 pipelines/run_fit.py"))
+        self.assertFalse(is_excluded_non_heavy_command("python3 -c 'pass'"))
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".agents").mkdir(parents=True)
+            (repo / ".agents" / "harness.json").write_text(
+                json.dumps(
+                    {
+                        "heavy_script_globs": ["pipelines/**/run_*.py"],
+                        "require_lease_for_heavy_commands": True,
+                        "require_heavy_log_redirect": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Passive/excluded commands referencing heavy glob never hit lease or redirect gates.
+            for safe_cmd in (
+                "git commit -m 'pipelines/vnext/run_stage_11.py'",
+                "ruff check pipelines/vnext/run_stage_11.py",
+                "uvx --offline ruff check pipelines/vnext/run_stage_11.py",
+                "python3 -m py_compile pipelines/vnext/run_stage_11.py",
+                "cat pipelines/vnext/run_stage_11.py",
+                "python3 scripts/inspect.py --target pipelines/vnext/run_stage_11.py",
+            ):
+                d_safe = explain_decision(agy_cmd_payload(safe_cmd, repo))
+                self.assertNotIn(
+                    d_safe.rule_id,
+                    ("lease.unleased_heavy_command_denied", "heavy_cmd.unredirected_stdout"),
+                    safe_cmd,
+                )
+
+            # Wrapped unleased heavy invocations are denied.
+            for unleased in (
+                "env FOO=1 timeout 60 uv run python3 -u -X utf8 pipelines/vnext/run_stage_11.py > run.log 2>&1",
+                'bash -c "python3 pipelines/vnext/run_stage_11.py" > run.log 2>&1',
+                "python3 -m pipelines.vnext.run_stage_11 > run.log 2>&1",
+                "./pipelines/vnext/run_stage_11.py > run.log 2>&1",
+            ):
+                d_deny = explain_decision(agy_cmd_payload(unleased, repo))
+                self.assertEqual(d_deny.rule_id, "lease.unleased_heavy_command_denied", unleased)
+
+            # Wrapped leased + redirected heavy commands pass both gates.
+            for leased_ok in (
+                "env FOO=1 timeout 60 execution-governor reserve run s11 -- python3 pipelines/vnext/run_stage_11.py > run.log 2>&1",
+                'execution-governor reserve run s11 -- bash -c "python3 pipelines/vnext/run_stage_11.py" | tee run.log',
+            ):
+                d_ok = explain_decision(agy_cmd_payload(leased_ok, repo))
+                self.assertNotIn(
+                    d_ok.rule_id,
+                    ("lease.unleased_heavy_command_denied", "heavy_cmd.unredirected_stdout"),
+                    leased_ok,
+                )
+
+            # Detached background nohup guard remains intact.
+            d_bg = explain_decision(agy_cmd_payload("nohup python3 work.py &", repo))
+            self.assertEqual(d_bg.rule_id, "shell.detached_background_denied")
 
 
 if __name__ == "__main__":

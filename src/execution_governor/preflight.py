@@ -19,54 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from execution_governor.config import HarnessConfig, parse_epoch_or_iso
-
-_HEREDOC_OP_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z0-9_]+))")
-
-
-def _strip_heredoc_bodies_fast(cmd: str) -> str:
-    shell_lines: list[str] = []
-    active: list[tuple[str, bool]] = []
-    for line in cmd.splitlines():
-        if active:
-            delim, allow_tabs = active[0]
-            cand = line.lstrip("\t") if allow_tabs else line
-            if cand.strip() == delim:
-                active.pop(0)
-            continue
-        shell_lines.append(line)
-        in_s = False
-        in_d = False
-        esc = False
-        i = 0
-        n = len(line)
-        while i < n:
-            ch = line[i]
-            if esc:
-                esc = False
-                i += 1
-                continue
-            if not in_s and ch == "\\":
-                esc = True
-                i += 1
-                continue
-            if not in_d and ch == "'":
-                in_s = not in_s
-                i += 1
-                continue
-            if not in_s and ch == '"':
-                in_d = not in_d
-                i += 1
-                continue
-            if not in_s and not in_d and line.startswith("<<", i) and not line.startswith("<<<", i):
-                m = _HEREDOC_OP_RE.match(line, i)
-                if m is not None:
-                    delim = m.group(1) or m.group(2) or m.group(3) or ""
-                    if delim:
-                        active.append((delim, line.startswith("<<-", i)))
-                    i = m.end()
-                    continue
-            i += 1
-    return "\n".join(shell_lines)
+from execution_governor.shell_safety import (
+    _split_shell_clauses,
+    extract_executed_entrypoints,
+    strip_heredoc_bodies,
+)
 
 
 def _glob_matches_posix(path_str: str, pattern: str) -> bool:
@@ -84,33 +41,76 @@ def _glob_matches_posix(path_str: str, pattern: str) -> bool:
     return norm_pat.startswith("**/") and fnmatch.fnmatchcase(norm_path, norm_pat[3:])
 
 
+def _normalize_script_candidates(raw_script: str, workspace_root: Path | None) -> list[str]:
+    tok = raw_script.strip("\"'`")
+    if not tok:
+        return []
+    norm_tok = tok.replace("\\", "/")
+    candidates: list[str] = [norm_tok]
+    if workspace_root is not None:
+        ws_variants: list[str] = [workspace_root.as_posix().rstrip("/") + "/"]
+        try:
+            resolved_ws = workspace_root.resolve().as_posix().rstrip("/") + "/"
+            if resolved_ws not in ws_variants:
+                ws_variants.append(resolved_ws)
+        except OSError:
+            pass
+        tok_variants: list[str] = [norm_tok]
+        if Path(tok).is_absolute():
+            try:
+                resolved_tok = Path(tok).resolve().as_posix()
+                if resolved_tok not in tok_variants:
+                    tok_variants.append(resolved_tok)
+            except OSError:
+                pass
+        for tv in tok_variants:
+            for ws_prefix in ws_variants:
+                if tv.startswith(ws_prefix):
+                    rel = tv[len(ws_prefix) :]
+                    if rel and rel not in candidates:
+                        candidates.append(rel)
+    return candidates
+
+
 def matches_heavy_command(cmd: str, cfg: HarnessConfig) -> bool:
-    """Return True if `cmd` matches any regex in `heavy_command_patterns` or glob in `heavy_script_globs`."""
-    for pat in cfg.heavy_command_patterns:
-        if not pat.strip():
-            continue
-        try:
-            if re.search(pat, cmd):
-                return True
-        except re.error:
-            continue
-    if cfg.heavy_script_globs:
-        try:
-            tokens = shlex.split(cmd, posix=True)
-        except ValueError:
-            tokens = cmd.split()
-        for raw_tok in tokens:
-            tok = raw_tok.strip("\"'`")
-            if not tok or tok.startswith("-"):
+    """Return True if any executed stage matches `heavy_command_patterns` or `heavy_script_globs`."""
+    patterns = [pat for pat in cfg.heavy_command_patterns if pat.strip()]
+    globs = [gpat for gpat in cfg.heavy_script_globs if gpat.strip()]
+    if not patterns and not globs:
+        return False
+
+    entrypoints = extract_executed_entrypoints(cmd)
+    if not entrypoints:
+        return False
+
+    if patterns:
+        for ep in entrypoints:
+            if ep.is_passive:
                 continue
-            norm_tok = tok.replace("\\", "/")
-            if cfg.workspace_root is not None:
-                ws_prefix = cfg.workspace_root.as_posix().rstrip("/") + "/"
-                if norm_tok.startswith(ws_prefix):
-                    norm_tok = norm_tok[len(ws_prefix) :]
-            for gpat in cfg.heavy_script_globs:
-                if gpat.strip() and _glob_matches_posix(norm_tok, gpat):
-                    return True
+            target_text = " ".join(ep.head_tokens) if ep.is_excluded else ep.stage_text
+            for pat in patterns:
+                try:
+                    if re.search(pat, target_text):
+                        return True
+                except re.error:
+                    continue
+
+    if globs:
+        for ep in entrypoints:
+            if ep.is_excluded:
+                continue
+            candidates: list[str] = []
+            if ep.script_entrypoint:
+                candidates.extend(_normalize_script_candidates(ep.script_entrypoint, cfg.workspace_root))
+            if ep.module_entrypoint:
+                mod = ep.module_entrypoint.strip()
+                if mod:
+                    mod_path = mod.replace(".", "/")
+                    candidates.extend((mod, f"{mod_path}.py", f"src/{mod_path}.py"))
+            for cand in candidates:
+                for gpat in globs:
+                    if _glob_matches_posix(cand, gpat):
+                        return True
     return False
 
 
@@ -159,69 +159,6 @@ def _receipt_timestamp_epoch(receipt: dict[str, Any], receipt_path: Path) -> flo
         return 0.0
 
 
-def _split_shell_clauses_fast(shell_src: str) -> list[str]:
-    clauses: list[str] = []
-    buf: list[str] = []
-    in_s = False
-    in_d = False
-    esc = False
-    i = 0
-    n = len(shell_src)
-    while i < n:
-        ch = shell_src[i]
-        if esc:
-            buf.append(ch)
-            esc = False
-            i += 1
-            continue
-        if not in_s and ch == "\\":
-            buf.append(ch)
-            esc = True
-            i += 1
-            continue
-        if not in_d and ch == "'":
-            buf.append(ch)
-            in_s = not in_s
-            i += 1
-            continue
-        if not in_s and ch == '"':
-            buf.append(ch)
-            in_d = not in_d
-            i += 1
-            continue
-        if not in_s and not in_d:
-            if shell_src.startswith(("&&", "||"), i):
-                cl = "".join(buf).strip()
-                if cl:
-                    clauses.append(cl)
-                buf.clear()
-                i += 2
-                continue
-            if ch in (";", "\n", "|"):
-                cl = "".join(buf).strip()
-                if cl:
-                    clauses.append(cl)
-                buf.clear()
-                i += 1
-                continue
-            if ch == "&":
-                prev_c = shell_src[i - 1] if i > 0 else ""
-                next_c = shell_src[i + 1] if i + 1 < n else ""
-                if prev_c not in ("&", ">", "<", "|") and next_c not in ("&", ">"):
-                    cl = "".join(buf).strip()
-                    if cl:
-                        clauses.append(cl)
-                    buf.clear()
-                    i += 1
-                    continue
-        buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        clauses.append(tail)
-    return clauses
-
-
 def _clause_is_preflight_exempt(clause: str, preflight_cmd: str) -> bool:
     stripped = clause.strip()
     if preflight_cmd and stripped == preflight_cmd:
@@ -261,12 +198,12 @@ def check_preflight_gate(
     if not matches_heavy_command(cmd, cfg):
         return None
 
-    shell_src = _strip_heredoc_bodies_fast(cmd)
+    shell_src, _ = strip_heredoc_bodies(cmd)
     preflight_cmd = cfg.preflight_command.strip()
     if preflight_cmd and shell_src.strip() == preflight_cmd:
         return None
 
-    clauses = _split_shell_clauses_fast(shell_src)
+    clauses, _ = _split_shell_clauses(shell_src)
     heavy_clauses = [cl for cl in clauses if matches_heavy_command(cl, cfg)]
     if heavy_clauses:
         if all(_clause_is_preflight_exempt(cl, preflight_cmd) for cl in heavy_clauses):

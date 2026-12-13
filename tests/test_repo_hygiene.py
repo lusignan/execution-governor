@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -10,6 +11,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from tests.helpers import REPO_ROOT
+
+# isort: split
+import execution_governor
 
 EXPECTED_FILES: frozenset[str] = frozenset(
     {
@@ -225,6 +229,29 @@ class TestRepoHygiene(unittest.TestCase):
                 self.assertEqual(entry["command"], "python3 ./hooks/governor_hook.py")
                 self.assertNotIn("matcher", entry)
                 self.assertNotIn("hooks", entry)
+
+    def test_version_sync_and_public_exports(self) -> None:
+        pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_text)
+        self.assertIsNotNone(match, "pyproject.toml must declare version")
+        assert match is not None
+        pyproject_version = match.group(1)
+
+        plugin_data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(pyproject_version, "0.2.1")
+        self.assertEqual(plugin_data["version"], pyproject_version)
+        self.assertEqual(execution_governor.__version__, pyproject_version)
+
+        for sym in (
+            "NON_HEAVY_ENTRYPOINT_BINARIES",
+            "NON_HEAVY_PYTHON_MODULES",
+            "PASSIVE_INSPECTION_BINARIES",
+            "SegmentEntrypoint",
+            "extract_executed_entrypoints",
+            "is_excluded_non_heavy_command",
+        ):
+            self.assertIn(sym, execution_governor.__all__)
+            self.assertTrue(hasattr(execution_governor, sym), sym)
 
 
 if __name__ == "__main__":
