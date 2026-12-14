@@ -26,11 +26,12 @@ from execution_governor.schedule import (
     build_clock_banner,
     read_roadmap_clock,
     record_ratchet_outcome,
+    reset_probe_loop_state,
     reset_roadmap_clock,
     utc_now,
 )
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 
 _USAGE_SUMMARY = """usage: execution-governor [--version] [--self-test] <command> [options]
        execution-governor  (reads hook JSON from stdin and writes decision JSON to stdout)
@@ -43,6 +44,7 @@ commands:
   clock status [--root DIR] [--json]         Inspect immutable Dual-ETA roadmap clock state
   clock reset --original-eta <ISO> [opts]    Explicitly reset roadmap_clock.json original target
   record-ratchet --status <S> [opts]         Record keep/discard/reset outcome for ratchet stall breaker
+  reset-probe-loop [--root DIR]              Reset repo-level cross-worker campaign probe loop state
   digest [--root DIR] [--glob PATTERN...]    Compute deterministic SHA-256 source-tree digest
   explain [options]                          Inspect decision, rule ID, wire response, and warnings
 """
@@ -271,6 +273,17 @@ def _cmd_record_ratchet(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_reset_probe_loop(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="execution-governor reset-probe-loop", allow_abbrev=False)
+    parser.add_argument("--root", "--cwd", dest="root", default=None)
+    parser.add_argument("--reason", default="cli_reset")
+    args = parser.parse_args(argv)
+    root, cfg = _resolve_root_and_cfg(args.root)
+    rec = reset_probe_loop_state(root, cfg, reason=args.reason)
+    print(json.dumps(rec, indent=2, sort_keys=True))
+    return 0
+
+
 def _cmd_digest(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="execution-governor digest")
     parser.add_argument("--root", default=None)
@@ -459,6 +472,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_clock(args_list[1:])
     if first == "record-ratchet":
         return _cmd_record_ratchet(args_list[1:])
+    if first == "reset-probe-loop":
+        return _cmd_reset_probe_loop(args_list[1:])
     if first == "digest":
         return _cmd_digest(args_list[1:])
     if first == "explain":

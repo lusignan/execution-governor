@@ -28,12 +28,15 @@ from execution_governor.config import (
 )
 from execution_governor.preflight import matches_heavy_command
 from execution_governor.schedule import (
+    _probe_dedup_key,
     check_ratchet_stall,
     finalize_ratchet_heavy_run,
     parse_iso_utc,
+    record_campaign_probe_run,
     record_ratchet_heavy_run,
 )
 from execution_governor.shell_safety import (
+    _is_readonly_python_introspection,
     extract_executed_entrypoints,
     is_dry_run_exempt_command,
     is_excluded_non_heavy_command,
@@ -1398,6 +1401,13 @@ def reserve_run(
         and not is_dry_run_exempt_command(cmd_str)
     )
     ratchet_records_run = ratchet_checks_stall and not _is_broker_fast_fail_exempt(cmd_str, eff_cfg)
+    campaign_probe_records_run = (
+        eff_cfg.effective_max_campaign_unedited_probes > 0
+        and not is_excluded_non_heavy_command(cmd_str)
+        and not is_dry_run_exempt_command(cmd_str)
+        and not _is_broker_fast_fail_exempt(cmd_str, eff_cfg)
+        and not _is_readonly_python_introspection(cmd_str, eff_cfg)
+    )
     allow_env = os.environ.get("EXECUTION_GOVERNOR_ALLOW_RATCHET", "").strip().lower() in (
         "1",
         "true",
@@ -1458,6 +1468,15 @@ def reserve_run(
                     cgroup_cap.attach_pid(proc.pid)
                 if ratchet_records_run:
                     record_ratchet_heavy_run(root, cmd_str, name=name)
+                if campaign_probe_records_run:
+                    record_campaign_probe_run(
+                        root,
+                        eff_cfg,
+                        cmd_str,
+                        source="reserve_run",
+                        dedup_key=_probe_dedup_key(cmd_str, eff_cfg.required_env_dict),
+                        transcript_path=transcript_path,
+                    )
                 update_lease_covered_pgids(
                     lease.lease_id,
                     [proc.pid],

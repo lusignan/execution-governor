@@ -14,6 +14,7 @@ from execution_governor.config import discover_harness_config
 from execution_governor.preflight import check_preflight_gate, matches_heavy_command
 from execution_governor.schedule import (
     build_clock_banner,
+    check_campaign_probe_loop_breaker,
     check_canary_wall_clock,
     check_ratchet_stall,
     check_swarm_budget,
@@ -23,7 +24,9 @@ from execution_governor.schedule import (
     is_spec_or_charter_path,
     record_canary_receipt,
     record_inflight_cmd,
+    record_post_tool_probe_run,
     record_post_tool_ratchet_run,
+    record_post_tool_source_edit_reset,
     script_key_from_cmd,
     stamp_roadmap_clock,
     utc_now,
@@ -421,7 +424,7 @@ def explain_decision(
                     )
 
             low_cmd = cmd.lower()
-            if "ratchet" in low_cmd or "allow" in low_cmd:
+            if "ratchet" in low_cmd or "[allow-" in low_cmd or "--allow-" in low_cmd:
                 clearance = _get_ratchet_clearance()
                 ratchet_override_reason = check_ratchet_self_override(
                     cmd,
@@ -532,9 +535,11 @@ def explain_decision(
 
     if norm_event == "PostToolUse":
         if tool_name in EDIT_TOOLS:
-            if target_path and is_spec_or_charter_path(target_path):
-                text = _extract_written_text(tool_name, args)
-                stamp_roadmap_clock(root, cfg, Path(target_path).stem, text, _get_user_input(), now_dt)
+            if target_path:
+                record_post_tool_source_edit_reset(root, cfg, target_path, now_dt=now_dt)
+                if is_spec_or_charter_path(target_path):
+                    text = _extract_written_text(tool_name, args)
+                    stamp_roadmap_clock(root, cfg, Path(target_path).stem, text, _get_user_input(), now_dt)
         elif tool_name in COMMAND_TOOLS:
             cmd, _ = _extract_cmd_and_key(args, harness)
             if cmd.strip():
@@ -560,6 +565,16 @@ def explain_decision(
                     cmd,
                     duration_seconds=dur_val,
                     exit_code=rc_val,
+                    now_dt=now_dt,
+                )
+                record_post_tool_probe_run(
+                    root,
+                    cfg,
+                    cmd,
+                    duration_seconds=dur_val,
+                    exit_code=rc_val,
+                    transcript_path=transcript_path,
+                    direct_user_input=direct_user_input,
                     now_dt=now_dt,
                 )
         return GovernorDecision(
@@ -704,6 +719,26 @@ def explain_decision(
                 rule_id="solo_loop.circuit_breaker",
                 reason=loop_reason,
                 wire_response=_deny_response(harness, loop_reason),
+                workspace_root=root_str,
+                config_warnings=warnings,
+            )
+
+        campaign_loop_reason = check_campaign_probe_loop_breaker(
+            cmd,
+            root,
+            cfg,
+            transcript_path=transcript_path,
+            direct_user_input=direct_user_input,
+            now_dt=now_dt,
+        )
+        if campaign_loop_reason is not None:
+            return GovernorDecision(
+                harness=harness,
+                event=norm_event,
+                action="deny",
+                rule_id="solo_loop.campaign_circuit_breaker",
+                reason=campaign_loop_reason,
+                wire_response=_deny_response(harness, campaign_loop_reason),
                 workspace_root=root_str,
                 config_warnings=warnings,
             )

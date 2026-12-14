@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -29,14 +31,23 @@ from execution_governor.cli import main
 from execution_governor.config import discover_harness_config
 from execution_governor.preflight import compute_tree_digest
 from execution_governor.schedule import (
+    _read_git_head_fast,
+    check_campaign_probe_loop_breaker,
     check_ratchet_stall,
     is_reserve_run_command,
+    probe_loop_state_path,
     ratchet_state_path,
+    read_probe_loop_state,
     read_ratchet_state,
     read_roadmap_clock,
+    record_campaign_probe_run,
+    record_canary_receipt,
+    record_inflight_cmd,
     record_ratchet_heavy_run,
     record_ratchet_outcome,
+    reset_probe_loop_state,
     reset_roadmap_clock,
+    script_key_from_cmd,
 )
 from execution_governor.shell_safety import (
     check_ratchet_self_override,
@@ -2286,6 +2297,498 @@ class TestScheduleAndCanaryClock(unittest.TestCase):
             st_mix = read_ratchet_state(repo)
             assert st_mix is not None
             self.assertEqual(st_mix["unrecorded_heavy_runs"], 1)
+
+    def test_script_key_redirection_stripping_and_canary_receipt_hygiene(self) -> None:
+        # 1. script_key_from_cmd strips redirections instead of leaking `mod:>` keys.
+        script_key_cases = (
+            ("python3 -m pkg.runner > run.log 2>&1", "pkg.runner"),
+            ("python3 -m pkg.runner 2>&1 > run.log", "pkg.runner"),
+            ("python3 -m pkg.runner train > run.log 2>&1", "pkg.runner:train"),
+            ("python3 -m pkg.runner>out.log", "pkg.runner"),
+            ("python3 -m pkg.runner < input.txt > out.log", "pkg.runner"),
+            ("execution-governor reserve run job -- python3 -m pkg.runner > out.log 2>&1", "pkg.runner"),
+            ("uv run python3 scripts/train_stage.py > train.log 2>&1", "train_stage.py"),
+        )
+        for cmd, expected_key in script_key_cases:
+            with self.subTest("script_key", cmd=cmd):
+                self.assertEqual(script_key_from_cmd(cmd), expected_key, cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_governed_repo(
+                Path(tmp) / "repo",
+                {"heavy_command_patterns": [r"\btrain_stage\.py\b"], "required_env": {}},
+            )
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+            t0 = dt.datetime(2026, 12, 14, 11, 0, 0, tzinfo=dt.timezone.utc)
+            receipts_path = repo / ".agents" / "state" / "canary_receipts.json"
+
+            # 2. Trivial read-only shell inspection commands skip writing canary_receipts.json.
+            trivial_cmds = (
+                "ls -la",
+                "grep -rn foo src/",
+                "rg pattern src/",
+                "nl -ba README.md",
+                "sed -n '1,20p' README.md",
+                "cat README.md | head -n 5",
+                "tail -n 10 README.md",
+                "wc -l README.md",
+                "stat README.md",
+                "git status --short",
+                "git diff HEAD",
+                "git log -n 5",
+                "git show HEAD",
+            )
+            for idx, cmd in enumerate(trivial_cmds):
+                rec_skip = record_canary_receipt(
+                    repo,
+                    cfg,
+                    {"exitCode": 0, "durationSec": 0.05},
+                    f"triv-{idx}",
+                    cmd,
+                    t0 + dt.timedelta(seconds=idx),
+                )
+                self.assertEqual(rec_skip["cmd_sha256"], hashlib.sha256(cmd.encode("utf-8")).hexdigest())
+            self.assertFalse(receipts_path.exists())
+
+            # Mutating sed -i, redirected ls, and non-readonly git ARE recorded.
+            for idx, non_triv in enumerate(
+                (
+                    "sed -i '' 's/a/b/' notes.txt",
+                    "ls -la > listing.txt",
+                    "git tag -l",
+                )
+            ):
+                record_canary_receipt(
+                    repo,
+                    cfg,
+                    {"exitCode": 0, "durationSec": 0.1},
+                    f"nontriv-{idx}",
+                    non_triv,
+                    t0 + dt.timedelta(seconds=30 + idx),
+                )
+            self.assertTrue(receipts_path.is_file())
+            raw_after_nontriv = json.loads(receipts_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(raw_after_nontriv["receipts"]), 3)
+
+            # 3. 300-char cmd truncation + cmd_sha256 in both inflight_cmds.json and canary_receipts.json.
+            long_cmd = "python3 scripts/train_stage.py --notes " + ("x" * 450)
+            expected_sha = hashlib.sha256(long_cmd.encode("utf-8")).hexdigest()
+            record_inflight_cmd(repo, "call-long", long_cmd, t0.timestamp(), {})
+            inflight_data = json.loads(
+                (repo / ".agents" / "state" / "inflight_cmds.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(inflight_data["id:call-long"]["cmd"]), 300)
+            self.assertEqual(inflight_data["id:call-long"]["cmd_sha256"], expected_sha)
+
+            rec_long = record_canary_receipt(
+                repo,
+                cfg,
+                {"exitCode": 0, "durationSec": 1.25},
+                "call-long",
+                long_cmd,
+                t0 + dt.timedelta(seconds=60),
+            )
+            self.assertEqual(len(rec_long["cmd"]), 300)
+            self.assertEqual(rec_long["cmd"], long_cmd[:300])
+            self.assertEqual(rec_long["cmd_sha256"], expected_sha)
+
+            # 4. 200-receipt rolling cap and 64-LRU by_script cap.
+            receipts_path.unlink()
+            for idx in range(210):
+                script_idx = idx % 75
+                cmd_i = f"python3 scripts/script_{script_idx:03d}.py --step {idx}"
+                record_canary_receipt(
+                    repo,
+                    cfg,
+                    {"exitCode": 0, "durationSec": 0.5},
+                    f"cap-{idx}",
+                    cmd_i,
+                    t0 + dt.timedelta(seconds=100 + idx),
+                )
+            # Re-touch oldest script_000.py so LRU keeps it while evicting truly stale keys.
+            record_canary_receipt(
+                repo,
+                cfg,
+                {"exitCode": 0, "durationSec": 0.5},
+                "cap-touch-0",
+                "python3 scripts/script_000.py --step 999",
+                t0 + dt.timedelta(seconds=500),
+            )
+            capped = json.loads(receipts_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(capped["receipts"]), 200)
+            self.assertEqual(len(capped["by_script"]), 64)
+            self.assertIn("script_000.py", capped["by_script"])
+            # The last recorded command is at the tail of receipts.
+            self.assertIn("script_000.py --step 999", capped["receipts"][-1]["cmd"])
+            # Oldest untouched script keys were evicted by the 64-entry LRU cap.
+            self.assertNotIn("script_060.py", capped["by_script"])
+
+    def test_campaign_probe_breaker_cross_worker_persistence_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = make_governed_repo(
+                tmp_dir / "repo",
+                {
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                    "max_worker_unedited_probes": 5,
+                    "max_campaign_unedited_probes": 3,
+                    "required_env": {},
+                },
+            )
+            (repo / "src").mkdir()
+            (repo / "src" / "model.py").write_text("WEIGHT = 1.0\n", encoding="utf-8")
+            script_stub = repo / "train_stage.py"
+            script_stub.write_text("import sys\n", encoding="utf-8")
+            lease_dir = tmp_dir / "leases"
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+            t0 = dt.datetime(2026, 12, 14, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+            # Simulate coordinator + 4 distinct respawned workers (each runs only 1 probe < per-worker cap 5).
+            brain = tmp_dir / "brain"
+            coord_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            coord_tr = brain / coord_id / ".system_generated" / "logs" / "transcript.jsonl"
+            coord_tr.parent.mkdir(parents=True, exist_ok=True)
+            coord_tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Investigate training variance"})
+                + "\n",
+                encoding="utf-8",
+            )
+
+            def _make_worker_tr(worker_hex: str) -> Path:
+                w_id = f"{worker_hex * 8}-{worker_hex * 4}-{worker_hex * 4}-{worker_hex * 4}-{worker_hex * 12}"
+                w_path = brain / w_id / ".system_generated" / "logs" / "transcript.jsonl"
+                w_path.parent.mkdir(parents=True, exist_ok=True)
+                w_path.write_text(
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "SYSTEM_MESSAGE",
+                            "content": f"[Message] sender={coord_id} content=[builder] investigate",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                return w_path
+
+            for idx, w_hex in enumerate(("1", "2", "3"), start=1):
+                w_tr = _make_worker_tr(w_hex)
+                decide(
+                    agy_cmd_payload(
+                        f"python3 train_stage.py --step {idx}",
+                        repo,
+                        event="PostToolUse",
+                        call_id=f"w-{idx}",
+                        transcript_path=str(w_tr),
+                        extra={"exitCode": 0, "durationSec": 12.0},
+                    ),
+                    now=t0 + dt.timedelta(seconds=idx * 10),
+                )
+
+            st_tripped = read_probe_loop_state(repo)
+            assert st_tripped is not None
+            self.assertEqual(st_tripped["consecutive_unedited_heavy_probes"], 3)
+
+            # Fresh 4th worker is blocked by persistent repo-level campaign circuit breaker.
+            w4_tr = _make_worker_tr("4")
+            d_block = explain_decision(
+                agy_cmd_payload("python3 train_stage.py --step 4", repo, transcript_path=str(w4_tr)),
+                now=t0 + dt.timedelta(seconds=45),
+            )
+            self.assertEqual(d_block.rule_id, "solo_loop.campaign_circuit_breaker")
+            self.assertIn("3 consecutive unedited heavy probes", d_block.reason)
+            self.assertIn("cap: 3", d_block.reason)
+            self.assertIn("train_stage.py --step 3", d_block.reason)
+
+            # Read-only introspection, verification, dry-run, and fast-fail stay unblocked.
+            for ok_cmd in (
+                "python3 -c 'import inspect, json; print(inspect.signature(json.loads))'",
+                "pytest -q",
+                "python3 train_stage.py --dry-run",
+                "python3 train_stage.py --fast-fail",
+            ):
+                d_ok = explain_decision(
+                    agy_cmd_payload(ok_cmd, repo, transcript_path=str(w4_tr)),
+                    now=t0 + dt.timedelta(seconds=46),
+                )
+                self.assertNotEqual(d_ok.rule_id, "solo_loop.campaign_circuit_breaker", ok_cmd)
+
+            # reserve_run + PostToolUse deduplication: running via reserve_run records once,
+            # and the matching PostToolUse hook consumes pending_reserve_dedup without double-counting.
+            reset_probe_loop_state(repo, cfg, reason="test_dedup", now_dt=t0)
+            py_pos = Path(sys.executable).as_posix()
+            script_pos = script_stub.as_posix()
+            rc_res = reserve_run(
+                "probe-dedup",
+                [py_pos, script_pos, "--step", "10"],
+                root=repo,
+                cfg=cfg,
+                reads=1,
+                poll_seconds=0.01,
+                watchdog_poll_seconds=0.02,
+                lease_dir=lease_dir,
+                transcript_path=str(w4_tr),
+                read_free_fn=lambda: 12.0,
+                footprint_fn=lambda _pid: (10 * MIB, 10 * MIB),
+            )
+            self.assertEqual(rc_res, 0)
+            st_after_res = read_probe_loop_state(repo)
+            assert st_after_res is not None
+            self.assertEqual(st_after_res["consecutive_unedited_heavy_probes"], 1)
+            self.assertEqual(len(st_after_res["pending_reserve_dedup"]), 1)
+
+            wrapped_post_cmd = (
+                f"execution-governor reserve run probe-dedup -- "
+                f"{shlex.quote(py_pos)} {shlex.quote(script_pos)} --step 10 > probe.log 2>&1"
+            )
+            decide(
+                agy_cmd_payload(
+                    wrapped_post_cmd,
+                    repo,
+                    event="PostToolUse",
+                    call_id="dedup-post",
+                    transcript_path=str(w4_tr),
+                    extra={"exitCode": 0, "durationSec": 10.0},
+                ),
+                now=t0 + dt.timedelta(seconds=55),
+            )
+            st_after_post = read_probe_loop_state(repo)
+            assert st_after_post is not None
+            self.assertEqual(st_after_post["consecutive_unedited_heavy_probes"], 1)
+            self.assertEqual(st_after_post["pending_reserve_dedup"], [])
+
+            # Subsequent distinct unreserved PostToolUse increments normally to 2.
+            decide(
+                agy_cmd_payload(
+                    f"{shlex.quote(py_pos)} {shlex.quote(script_pos)} --step 11",
+                    repo,
+                    event="PostToolUse",
+                    call_id="post-2",
+                    transcript_path=str(w4_tr),
+                    extra={"exitCode": 0, "durationSec": 10.0},
+                ),
+                now=t0 + dt.timedelta(seconds=60),
+            )
+            st_after_second = read_probe_loop_state(repo)
+            assert st_after_second is not None
+            self.assertEqual(st_after_second["consecutive_unedited_heavy_probes"], 2)
+
+    def test_campaign_probe_breaker_five_auto_resets_and_fast_path_latency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            repo = make_governed_repo(
+                tmp_dir / "repo",
+                {
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                    "watched_source_globs": ["src/**/*.py"],
+                    "max_campaign_unedited_probes": 2,
+                    "required_env": {},
+                },
+            )
+            (repo / "src").mkdir()
+            src_file = repo / "src" / "model.py"
+            src_file.write_text("VALUE = 1\n", encoding="utf-8")
+            # Initialize synthetic .git/HEAD + refs/heads/main (no git subprocess needed).
+            refs_dir = repo / ".git" / "refs" / "heads"
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            head_sha_1 = "a" * 40
+            head_sha_2 = "b" * 40
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (refs_dir / "main").write_text(f"{head_sha_1}\n", encoding="utf-8")
+            self.assertEqual(_read_git_head_fast(repo), head_sha_1)
+
+            cfg = discover_harness_config(cwd=str(repo))
+            assert cfg is not None
+            t0 = dt.datetime(2026, 12, 14, 13, 0, 0, tzinfo=dt.timezone.utc)
+
+            # Fast-path verification (A): state file missing -> zero expensive calls & <5ms avg latency.
+            self.assertFalse(probe_loop_state_path(repo).exists())
+            with (
+                mock.patch("execution_governor.schedule.compute_tree_digest") as spy_digest,
+                mock.patch("execution_governor.schedule._read_git_head_fast") as spy_head,
+                mock.patch("execution_governor.schedule.resolve_effective_human_turn_input") as spy_human,
+            ):
+                ts_a = time.perf_counter()
+                for _ in range(50):
+                    self.assertIsNone(
+                        check_campaign_probe_loop_breaker("python3 train_stage.py", repo, cfg, now_dt=t0)
+                    )
+                avg_missing_ms = ((time.perf_counter() - ts_a) * 1000.0) / 50.0
+                self.assertEqual(spy_digest.call_count, 0)
+                self.assertEqual(spy_head.call_count, 0)
+                self.assertEqual(spy_human.call_count, 0)
+                self.assertLess(avg_missing_ms, 5.0)
+
+            # Fast-path verification (B): state present but count (1) < cap (2) -> zero expensive calls & <5ms avg.
+            record_campaign_probe_run(repo, cfg, "python3 train_stage.py --warm 1", now_dt=t0)
+            with (
+                mock.patch("execution_governor.schedule.compute_tree_digest") as spy_digest_b,
+                mock.patch("execution_governor.schedule._read_git_head_fast") as spy_head_b,
+                mock.patch("execution_governor.schedule.resolve_effective_human_turn_input") as spy_human_b,
+            ):
+                ts_b = time.perf_counter()
+                for _ in range(50):
+                    self.assertIsNone(
+                        check_campaign_probe_loop_breaker("python3 train_stage.py", repo, cfg, now_dt=t0)
+                    )
+                avg_below_ms = ((time.perf_counter() - ts_b) * 1000.0) / 50.0
+                self.assertEqual(spy_digest_b.call_count, 0)
+                self.assertEqual(spy_head_b.call_count, 0)
+                self.assertEqual(spy_human_b.call_count, 0)
+                self.assertLess(avg_below_ms, 5.0)
+
+            def _trip_cap(*, transcript_path: str = "", direct_user_input: str = "") -> None:
+                reset_probe_loop_state(repo, cfg, reason="prep", user_input=direct_user_input, now_dt=t0)
+                record_campaign_probe_run(
+                    repo,
+                    cfg,
+                    "python3 train_stage.py --p 1",
+                    transcript_path=transcript_path,
+                    direct_user_input=direct_user_input,
+                    now_dt=t0,
+                )
+                record_campaign_probe_run(
+                    repo,
+                    cfg,
+                    "python3 train_stage.py --p 2",
+                    transcript_path=transcript_path,
+                    direct_user_input=direct_user_input,
+                    now_dt=t0,
+                )
+                d_pre = explain_decision(
+                    agy_cmd_payload(
+                        "python3 train_stage.py --p 3",
+                        repo,
+                        last_user_input=direct_user_input,
+                        transcript_path=transcript_path,
+                    ),
+                    now=t0,
+                )
+                self.assertEqual(d_pre.rule_id, "solo_loop.campaign_circuit_breaker")
+
+            # Auto-reset 1: Watched source tree digest changed.
+            _trip_cap()
+            src_file.write_text("VALUE = 2\n", encoding="utf-8")
+            d_r1 = explain_decision(agy_cmd_payload("python3 train_stage.py --p 3", repo), now=t0)
+            self.assertNotEqual(d_r1.rule_id, "solo_loop.campaign_circuit_breaker")
+            st_r1 = read_probe_loop_state(repo)
+            assert st_r1 is not None
+            self.assertEqual(st_r1["consecutive_unedited_heavy_probes"], 0)
+            self.assertEqual(st_r1["last_reset_reason"], "tree_digest_changed")
+
+            # Auto-reset 2: git HEAD advanced (without modifying watched_source_globs).
+            _trip_cap()
+            (refs_dir / "main").write_text(f"{head_sha_2}\n", encoding="utf-8")
+            self.assertEqual(_read_git_head_fast(repo), head_sha_2)
+            d_r2 = explain_decision(agy_cmd_payload("python3 train_stage.py --p 3", repo), now=t0)
+            self.assertNotEqual(d_r2.rule_id, "solo_loop.campaign_circuit_breaker")
+            st_r2 = read_probe_loop_state(repo)
+            assert st_r2 is not None
+            self.assertEqual(st_r2["consecutive_unedited_heavy_probes"], 0)
+            self.assertEqual(st_r2["last_reset_reason"], "git_head_changed")
+
+            # Auto-reset 3: PostToolUse non-state source edit (while .agents/state/ edit does NOT reset).
+            _trip_cap()
+            decide(
+                agy_edit_payload(
+                    repo / ".agents" / "state" / "scratch.json",
+                    "{}\n",
+                    repo,
+                    event="PostToolUse",
+                ),
+                now=t0,
+            )
+            d_still_blocked = explain_decision(agy_cmd_payload("python3 train_stage.py --p 3", repo), now=t0)
+            self.assertEqual(d_still_blocked.rule_id, "solo_loop.campaign_circuit_breaker")
+
+            decide(
+                agy_edit_payload(repo / "docs" / "notes.md", "updated\n", repo, event="PostToolUse"),
+                now=t0,
+            )
+            d_r3 = explain_decision(agy_cmd_payload("python3 train_stage.py --p 3", repo), now=t0)
+            self.assertNotEqual(d_r3.rule_id, "solo_loop.campaign_circuit_breaker")
+            st_r3 = read_probe_loop_state(repo)
+            assert st_r3 is not None
+            self.assertEqual(st_r3["consecutive_unedited_heavy_probes"], 0)
+            self.assertEqual(st_r3["last_reset_reason"], "source_edit:docs/notes.md")
+
+            # Auto-reset 4: User prompt change AND explicit human clearance (via parent coordinator lineage).
+            brain = tmp_dir / "brain_resets"
+            coord_id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+            worker_id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+            coord_tr = brain / coord_id / ".system_generated" / "logs" / "transcript.jsonl"
+            worker_tr = brain / worker_id / ".system_generated" / "logs" / "transcript.jsonl"
+            coord_tr.parent.mkdir(parents=True, exist_ok=True)
+            worker_tr.parent.mkdir(parents=True, exist_ok=True)
+            coord_tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Diagnose stage 1"}) + "\n",
+                encoding="utf-8",
+            )
+            worker_tr.write_text(
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"[Message] sender={coord_id} content=[builder] run diagnostics",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            _trip_cap(transcript_path=str(worker_tr))
+            # (4a) Coordinator receives a new human turn prompt -> user_input_changed auto-reset.
+            with coord_tr.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Reported."}) + "\n")
+                fh.write(
+                    json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Check stage 2 instead"}) + "\n"
+                )
+            d_r4a = explain_decision(
+                agy_cmd_payload("python3 train_stage.py --p 3", repo, transcript_path=str(worker_tr)),
+                now=t0,
+            )
+            self.assertNotEqual(d_r4a.rule_id, "solo_loop.campaign_circuit_breaker")
+            st_r4a = read_probe_loop_state(repo)
+            assert st_r4a is not None
+            self.assertEqual(st_r4a["last_reset_reason"], "user_input_changed")
+
+            # (4b) Explicit bracketed bypass token `[allow-probes]` clears breaker.
+            _trip_cap(direct_user_input="Inspect loss curve")
+            d_r4b = explain_decision(
+                agy_cmd_payload(
+                    "python3 train_stage.py --p 3", repo, last_user_input="Go ahead [allow-probes]"
+                ),
+                now=t0,
+            )
+            self.assertNotEqual(d_r4b.rule_id, "solo_loop.campaign_circuit_breaker")
+            st_r4b = read_probe_loop_state(repo)
+            assert st_r4b is not None
+            self.assertEqual(st_r4b["last_reset_reason"], "human_bypass_token")
+
+            # (4c) Plain-English human clearance (`continue`) clears breaker once.
+            _trip_cap(direct_user_input="Inspect loss curve")
+            d_r4c = explain_decision(
+                agy_cmd_payload("python3 train_stage.py --p 3", repo, last_user_input="Please continue"),
+                now=t0,
+            )
+            self.assertNotEqual(d_r4c.rule_id, "solo_loop.campaign_circuit_breaker")
+            st_r4c = read_probe_loop_state(repo)
+            assert st_r4c is not None
+            self.assertEqual(st_r4c["last_reset_reason"], "human_probe_clearance")
+
+            # Auto-reset 5: CLI `execution-governor reset-probe-loop --root <repo>`.
+            _trip_cap()
+            buf_cli = io.StringIO()
+            with redirect_stdout(buf_cli):
+                rc_cli = main(["reset-probe-loop", "--root", str(repo)])
+            self.assertEqual(rc_cli, 0)
+            st_r5 = read_probe_loop_state(repo)
+            assert st_r5 is not None
+            self.assertEqual(st_r5["consecutive_unedited_heavy_probes"], 0)
+            self.assertEqual(st_r5["last_reset_reason"], "cli_reset")
+            d_r5 = explain_decision(agy_cmd_payload("python3 train_stage.py --p 3", repo), now=t0)
+            self.assertNotEqual(d_r5.rule_id, "solo_loop.campaign_circuit_breaker")
 
 
 if __name__ == "__main__":

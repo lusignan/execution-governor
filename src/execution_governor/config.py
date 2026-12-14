@@ -55,6 +55,7 @@ CANONICAL_KEYS: frozenset[str] = frozenset(
         "frozen_eval_metrics",
         "max_worker_unedited_probes",
         "max_worker_solo_seconds",
+        "max_campaign_unedited_probes",
         "enable_global_shell_hang_guard",
         "required_env",
         "require_heavy_log_redirect",
@@ -92,6 +93,7 @@ class HarnessConfig:
     frozen_eval_metrics: tuple[str, ...] = ()
     max_worker_unedited_probes: int = 5
     max_worker_solo_seconds: int = 2700
+    max_campaign_unedited_probes: int | None = None
     enable_global_shell_hang_guard: bool = True
     required_env: tuple[tuple[str, str], ...] = DEFAULT_REQUIRED_ENV
     require_heavy_log_redirect: bool = False
@@ -104,6 +106,13 @@ class HarnessConfig:
     workspace_root: Path | None = None
     sources: tuple[str, ...] = ()
     config_warnings: tuple[str, ...] = ()
+
+    @property
+    def effective_max_campaign_unedited_probes(self) -> int:
+        """Return effective repo-level cross-worker heavy-probe cap (auto-derived when None; 0 disables)."""
+        if self.max_campaign_unedited_probes is not None:
+            return max(0, int(self.max_campaign_unedited_probes))
+        return max(12, 3 * self.max_worker_unedited_probes) if self.max_worker_unedited_probes > 0 else 0
 
     @property
     def effective_max_ratchet_trials_per_reset(self) -> int:
@@ -145,6 +154,7 @@ class HarnessConfig:
             "frozen_eval_metrics": list(self.frozen_eval_metrics),
             "max_worker_unedited_probes": self.max_worker_unedited_probes,
             "max_worker_solo_seconds": self.max_worker_solo_seconds,
+            "max_campaign_unedited_probes": self.effective_max_campaign_unedited_probes,
             "enable_global_shell_hang_guard": self.enable_global_shell_hang_guard,
             "required_env": dict(self.required_env),
             "require_heavy_log_redirect": self.require_heavy_log_redirect,
@@ -209,7 +219,7 @@ def _apply_layer(
                 values[key] = int(val)
             else:
                 warnings.append(f"{source}: invalid value for '{key}'")
-        elif key == "max_ratchet_trials_per_reset":
+        elif key in ("max_ratchet_trials_per_reset", "max_campaign_unedited_probes"):
             if val is None:
                 values[key] = None
             elif _is_int(val) and int(val) >= 0:
@@ -296,6 +306,7 @@ def _default_values() -> dict[str, Any]:
         "frozen_eval_metrics": (),
         "max_worker_unedited_probes": 5,
         "max_worker_solo_seconds": 2700,
+        "max_campaign_unedited_probes": None,
         "enable_global_shell_hang_guard": True,
         "required_env": DEFAULT_REQUIRED_ENV,
         "require_heavy_log_redirect": False,
@@ -360,6 +371,7 @@ def load_harness_config_files(
         frozen_eval_metrics=values["frozen_eval_metrics"],
         max_worker_unedited_probes=values["max_worker_unedited_probes"],
         max_worker_solo_seconds=values["max_worker_solo_seconds"],
+        max_campaign_unedited_probes=values["max_campaign_unedited_probes"],
         enable_global_shell_hang_guard=values["enable_global_shell_hang_guard"],
         required_env=values["required_env"],
         require_heavy_log_redirect=values["require_heavy_log_redirect"],

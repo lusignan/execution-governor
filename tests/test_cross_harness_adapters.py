@@ -34,9 +34,16 @@ from execution_governor.config import (
     effective_host_max_ram_gib,
     load_harness_config_files,
 )
-from execution_governor.schedule import reset_roadmap_clock
+from execution_governor.schedule import (
+    check_campaign_probe_loop_breaker,
+    read_probe_loop_state,
+    record_campaign_probe_run,
+    reset_roadmap_clock,
+)
 from execution_governor.shell_safety import (
+    check_ratchet_self_override,
     has_human_ratchet_clearance,
+    resolve_ratchet_clearance,
     turn_context_from_transcript,
 )
 
@@ -189,7 +196,7 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
         with redirect_stdout(buf_ver):
             rc_ver = main(["--version"])
         self.assertEqual(rc_ver, 0)
-        self.assertIn("0.2.2", buf_ver.getvalue())
+        self.assertIn("0.2.3", buf_ver.getvalue())
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_governed_repo(Path(tmp) / "repo")
@@ -1080,6 +1087,213 @@ class TestCrossHarnessAdaptersAndConfig(unittest.TestCase):
                     preceding_assistant=gem_ctx.preceding_assistant,
                 )
             )
+
+    def test_tightened_ratchet_transcript_scan_trigger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            plain_repo = tmp_dir / "plain"
+            (plain_repo / ".git").mkdir(parents=True)
+            gov_repo = make_governed_repo(
+                tmp_dir / "gov",
+                {"required_env": {}, "max_ratchet_discards": 0},
+            )
+            tr = tmp_dir / "session.jsonl"
+            tr.write_text(
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Inspect files"}) + "\n",
+                encoding="utf-8",
+            )
+
+            # Ordinary "allow" substrings never trigger ratchet transcript scanning.
+            for repo in (plain_repo, gov_repo):
+                for ordinary_cmd in (
+                    "grep -n allowlist README.md",
+                    "echo allow_empty",
+                    "ls -la allow_dir",
+                ):
+                    with mock.patch(
+                        "execution_governor.adapters.resolve_ratchet_clearance",
+                        wraps=resolve_ratchet_clearance,
+                    ) as spy_clearance:
+                        d_ord = explain_decision(
+                            agy_cmd_payload(ordinary_cmd, repo, extra={"transcriptPath": str(tr)})
+                        )
+                        self.assertNotEqual(d_ord.rule_id, "ratchet.self_override_denied", ordinary_cmd)
+                        self.assertEqual(spy_clearance.call_count, 0, ordinary_cmd)
+
+                    with mock.patch(
+                        "execution_governor.shell_safety.resolve_ratchet_clearance",
+                        wraps=resolve_ratchet_clearance,
+                    ) as spy_ss:
+                        self.assertIsNone(
+                            check_ratchet_self_override(ordinary_cmd, transcript_path=str(tr))
+                        )
+                        self.assertEqual(spy_ss.call_count, 0, ordinary_cmd)
+
+            # Explicit ratchet / bracketed [allow- / --allow- tokens do invoke clearance lookup.
+            for trigger_cmd in (
+                "echo ratchet_notes",
+                "echo [allow-ratchet]",
+                "python3 tool.py --allow-override",
+            ):
+                with mock.patch(
+                    "execution_governor.adapters.resolve_ratchet_clearance",
+                    wraps=resolve_ratchet_clearance,
+                ) as spy_trig:
+                    explain_decision(
+                        agy_cmd_payload(trigger_cmd, plain_repo, extra={"transcriptPath": str(tr)})
+                    )
+                    self.assertEqual(spy_trig.call_count, 1, trigger_cmd)
+
+                with mock.patch(
+                    "execution_governor.shell_safety.resolve_ratchet_clearance",
+                    wraps=resolve_ratchet_clearance,
+                ) as spy_ss_trig:
+                    check_ratchet_self_override(trigger_cmd, transcript_path=str(tr))
+                    self.assertEqual(spy_ss_trig.call_count, 1, trigger_cmd)
+
+            # Real self-overrides remain strictly denied without human clearance.
+            for override_cmd in (
+                "EXECUTION_GOVERNOR_ALLOW_RATCHET=1 python3 train.py",
+                "execution-governor record-ratchet --status reset",
+                "execution-governor reserve run job --allow-ratchet -- python3 train.py",
+            ):
+                d_deny = explain_decision(
+                    agy_cmd_payload(override_cmd, plain_repo, extra={"transcriptPath": str(tr)})
+                )
+                self.assertEqual(d_deny.rule_id, "ratchet.self_override_denied", override_cmd)
+
+    def test_campaign_probe_config_and_cli_reset_probe_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 1. Default auto-derivation, floor (12), scaling (3x), explicit 0 disable, explicit int, invalid values.
+            cfg_default = HarnessConfig()
+            self.assertIsNone(cfg_default.max_campaign_unedited_probes)
+            self.assertEqual(cfg_default.effective_max_campaign_unedited_probes, 15)
+            self.assertEqual(cfg_default.to_dict()["max_campaign_unedited_probes"], 15)
+
+            cfg_floor_file = tmp_dir / "floor.json"
+            cfg_floor_file.write_text(
+                json.dumps({"max_worker_unedited_probes": 2}),
+                encoding="utf-8",
+            )
+            cfg_floor = load_harness_config_files([cfg_floor_file], workspace_root=tmp_dir)
+            self.assertIsNone(cfg_floor.max_campaign_unedited_probes)
+            self.assertEqual(cfg_floor.effective_max_campaign_unedited_probes, 12)
+
+            cfg_scale_file = tmp_dir / "scale.json"
+            cfg_scale_file.write_text(
+                json.dumps({"max_worker_unedited_probes": 6, "max_campaign_unedited_probes": None}),
+                encoding="utf-8",
+            )
+            cfg_scale = load_harness_config_files([cfg_scale_file], workspace_root=tmp_dir)
+            self.assertIsNone(cfg_scale.max_campaign_unedited_probes)
+            self.assertEqual(cfg_scale.effective_max_campaign_unedited_probes, 18)
+
+            cfg_zero_file = tmp_dir / "zero.json"
+            cfg_zero_file.write_text(
+                json.dumps({"max_campaign_unedited_probes": 0}),
+                encoding="utf-8",
+            )
+            cfg_zero = load_harness_config_files([cfg_zero_file], workspace_root=tmp_dir)
+            self.assertEqual(cfg_zero.max_campaign_unedited_probes, 0)
+            self.assertEqual(cfg_zero.effective_max_campaign_unedited_probes, 0)
+            self.assertEqual(cfg_zero.to_dict()["max_campaign_unedited_probes"], 0)
+
+            cfg_explicit_file = tmp_dir / "explicit.json"
+            cfg_explicit_file.write_text(
+                json.dumps({"max_campaign_unedited_probes": 7}),
+                encoding="utf-8",
+            )
+            cfg_explicit = load_harness_config_files([cfg_explicit_file], workspace_root=tmp_dir)
+            self.assertEqual(cfg_explicit.max_campaign_unedited_probes, 7)
+            self.assertEqual(cfg_explicit.effective_max_campaign_unedited_probes, 7)
+            self.assertEqual(cfg_explicit.to_dict()["max_campaign_unedited_probes"], 7)
+
+            for bad_val in (True, -1, "12", 4.5):
+                bad_file = tmp_dir / f"bad_{type(bad_val).__name__}.json"
+                bad_file.write_text(
+                    json.dumps({"max_campaign_unedited_probes": bad_val}),
+                    encoding="utf-8",
+                )
+                cfg_bad = load_harness_config_files([bad_file], workspace_root=tmp_dir)
+                self.assertIsNone(cfg_bad.max_campaign_unedited_probes)
+                self.assertIn(
+                    "invalid value for 'max_campaign_unedited_probes'",
+                    "\n".join(cfg_bad.config_warnings),
+                )
+
+            # Layering: worktree overlay can disable or revert explicit base value back to None.
+            cfg_layered_disable = load_harness_config_files(
+                [cfg_explicit_file, cfg_zero_file],
+                workspace_root=tmp_dir,
+            )
+            self.assertEqual(cfg_layered_disable.effective_max_campaign_unedited_probes, 0)
+            cfg_layered_null = load_harness_config_files(
+                [cfg_explicit_file, cfg_scale_file],
+                workspace_root=tmp_dir,
+            )
+            self.assertIsNone(cfg_layered_null.max_campaign_unedited_probes)
+            self.assertEqual(cfg_layered_null.effective_max_campaign_unedited_probes, 18)
+
+            # 2. `reset-probe-loop [--root DIR]` CLI resets persisted state and clears breaker.
+            repo = make_governed_repo(
+                tmp_dir / "cli_probe_repo",
+                {
+                    "heavy_command_patterns": [r"\btrain_stage\.py\b"],
+                    "max_campaign_unedited_probes": 2,
+                    "required_env": {},
+                },
+            )
+            (repo / "src").mkdir()
+            (repo / "src" / "model.py").write_text("x = 1\n", encoding="utf-8")
+            cfg_repo = discover_harness_config(cwd=str(repo))
+            assert cfg_repo is not None
+            t0 = dt.datetime(2026, 12, 14, 10, 0, 0, tzinfo=dt.timezone.utc)
+
+            record_campaign_probe_run(repo, cfg_repo, "python3 train_stage.py --step 1", now_dt=t0)
+            record_campaign_probe_run(repo, cfg_repo, "python3 train_stage.py --step 2", now_dt=t0)
+            blocked = check_campaign_probe_loop_breaker(
+                "python3 train_stage.py --step 3",
+                repo,
+                cfg_repo,
+                now_dt=t0,
+            )
+            self.assertIsNotNone(blocked)
+            assert blocked is not None
+            self.assertIn("solo_loop.campaign_circuit_breaker", blocked)
+
+            buf_reset = io.StringIO()
+            with redirect_stdout(buf_reset):
+                rc_reset = main(
+                    ["reset-probe-loop", "--root", str(repo), "--reason", "operator_clear"]
+                )
+            self.assertEqual(rc_reset, 0)
+            parsed_reset = json.loads(buf_reset.getvalue())
+            self.assertEqual(parsed_reset["consecutive_unedited_heavy_probes"], 0)
+            self.assertEqual(parsed_reset["last_reset_reason"], "operator_clear")
+            self.assertEqual(parsed_reset["recent_probes"], [])
+
+            persisted = read_probe_loop_state(repo)
+            assert persisted is not None
+            self.assertEqual(persisted["consecutive_unedited_heavy_probes"], 0)
+            self.assertIsNone(
+                check_campaign_probe_loop_breaker(
+                    "python3 train_stage.py --step 3",
+                    repo,
+                    cfg_repo,
+                    now_dt=t0,
+                )
+            )
+
+            # Hook stdin-hang guard recognizes reset-probe-loop as a non-blocking subcommand.
+            d_cli_hook = explain_decision(
+                agy_cmd_payload(
+                    f"python3 hooks/governor_hook.py reset-probe-loop --root {repo.as_posix()}",
+                    repo,
+                )
+            )
+            self.assertNotEqual(d_cli_hook.rule_id, "shell.hook_stdin_hang_denied")
 
 
 if __name__ == "__main__":

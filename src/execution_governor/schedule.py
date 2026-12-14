@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,9 +18,21 @@ from typing import Any
 from execution_governor.config import HarnessConfig, load_swarm_budget
 from execution_governor.preflight import compute_tree_digest, matches_heavy_command
 from execution_governor.shell_safety import (
+    _has_unquoted_file_write_redirect,
+    _is_readonly_python_introspection,
+    _norm_bin_name,
+    _split_pipeline_stages,
     _split_shell_segments,
+    _strip_redirections,
+    _unwrap_execution_wrappers,
     extract_executed_entrypoints,
+    has_human_probe_clearance,
+    has_turn_probe_bypass_token,
+    is_dry_run_exempt_command,
+    is_excluded_non_heavy_command,
+    is_fast_fail_exempt_command,
     is_python_command,
+    resolve_effective_human_turn_input,
     resolve_ratchet_clearance,
     strip_heredoc_bodies,
     tokenize_shell_words,
@@ -232,7 +245,7 @@ def script_key_from_cmd(cmd: str) -> str:
     """Extract canonical script or module key from a shell command (unwrapping `reserve run` & `uv run`)."""
     shell_src, _ = strip_heredoc_bodies(cmd)
     for cl in _split_clauses_simple(shell_src):
-        toks, _ = unwrap_runner_tokens(_tokenize_shell(cl))
+        toks, _ = unwrap_runner_tokens(_strip_redirections(_tokenize_shell(cl)))
         if not toks:
             continue
         base = Path(toks[0].strip("\"'").replace("\\", "/")).name.lower()
@@ -241,12 +254,15 @@ def script_key_from_cmd(cmd: str) -> str:
             while i < len(toks):
                 t = toks[i].strip("\"'")
                 if t == "-m" and i + 1 < len(toks):
-                    mod = toks[i + 1].strip("\"'")
-                    sub = (
+                    mod = toks[i + 1].strip("\"'").split(">", 1)[0].split("<", 1)[0]
+                    raw_sub = (
                         toks[i + 2].strip("\"'")
                         if i + 2 < len(toks) and not toks[i + 2].startswith("-")
                         else ""
                     )
+                    sub = raw_sub if raw_sub and not raw_sub.startswith((">", "<", "|", "&")) else ""
+                    if not mod:
+                        break
                     return f"{mod}:{sub}" if sub else mod
                 if t.startswith("-"):
                     i += 2 if t in ("-W", "-X", "-c") else 1
@@ -676,6 +692,172 @@ def _strip_exported_prefix(cmd: str, required_env: dict[str, str]) -> str:
     return s
 
 
+_MAX_RECEIPT_CMD_CHARS: int = 300
+_MAX_CANARY_RECEIPTS: int = 200
+_MAX_CANARY_BY_SCRIPT: int = 64
+_TRIVIAL_READONLY_SHELL_BINS: frozenset[str] = frozenset(
+    {
+        "ls",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "nl",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "stat",
+        "pwd",
+        "cd",
+        "echo",
+        "printf",
+        "which",
+        "type",
+        "file",
+        "readlink",
+        "realpath",
+        "basename",
+        "dirname",
+        "true",
+        "false",
+    }
+)
+_GIT_READONLY_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "describe",
+        "shortlog",
+        "blame",
+        "grep",
+    }
+)
+_GIT_GLOBAL_VAL_FLAGS: frozenset[str] = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--exec-path",
+    }
+)
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()
+
+
+def _inflight_lock_path(root: Path) -> Path:
+    return root / ".agents" / "state" / ".inflight_cmds.lock"
+
+
+def _canary_receipts_lock_path(root: Path) -> Path:
+    return root / ".agents" / "state" / ".canary_receipts.lock"
+
+
+def _is_sed_readonly_args(args: list[str]) -> bool:
+    skip_next = False
+    for raw in args:
+        arg = raw.strip("\"'")
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--":
+            break
+        if arg in ("-e", "-f", "--expression", "--file"):
+            skip_next = True
+            continue
+        if arg == "--in-place" or arg.startswith("--in-place="):
+            return False
+        if arg == "-i" or arg.startswith("-i"):
+            return False
+        if arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:]:
+            return False
+    return True
+
+
+def _extract_git_subcommand(args: list[str]) -> str:
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i].strip("\"'")
+        if not tok:
+            i += 1
+            continue
+        if tok == "--":
+            return ""
+        if tok in _GIT_GLOBAL_VAL_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok.lower()
+    return ""
+
+
+def _is_trivial_readonly_shell_inspection(cmd: str, cfg: HarnessConfig) -> bool:
+    """Return True when `cmd` consists exclusively of trivial read-only shell inspection with zero heavy/canary match."""
+    if not cmd.strip():
+        return False
+    if script_key_from_cmd(cmd):
+        return False
+    if matches_heavy_command(cmd, cfg) or is_reserve_run_command(cmd):
+        return False
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not shell_src.strip() or _has_unquoted_file_write_redirect(shell_src):
+        return False
+
+    saw_stage = False
+    for segment in _split_shell_segments(shell_src):
+        for stage in _split_pipeline_stages(segment):
+            raw_tokens = _tokenize_shell(stage)
+            toks = _strip_redirections(raw_tokens)
+            inner, used_res, used_uv, is_cmd_lookup = _unwrap_execution_wrappers(toks)
+            if used_res or used_uv:
+                return False
+            if not inner or inner[0].startswith("#"):
+                continue
+            saw_stage = True
+            if is_cmd_lookup:
+                continue
+            head = _norm_bin_name(inner[0])
+            if head in _TRIVIAL_READONLY_SHELL_BINS:
+                continue
+            if head == "sed":
+                if not _is_sed_readonly_args(inner[1:]):
+                    return False
+                continue
+            if head == "git":
+                sub = _extract_git_subcommand(inner[1:])
+                if sub not in _GIT_READONLY_SUBCOMMANDS:
+                    return False
+                continue
+            return False
+    return saw_stage
+
+
+def _receipt_lru_sort_key(item: tuple[str, Any]) -> tuple[float, str, str]:
+    key, val = item
+    if isinstance(val, dict):
+        raw_epoch = val.get("ts_epoch")
+        if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+            return (float(raw_epoch), str(val.get("ts") or ""), key)
+        ts_str = str(val.get("ts") or "")
+        parsed = parse_iso_utc(ts_str)
+        return (parsed.timestamp() if parsed is not None else 0.0, ts_str, key)
+    return (0.0, "", key)
+
+
 def record_inflight_cmd(
     root: Path,
     call_id: str,
@@ -688,22 +870,27 @@ def record_inflight_cmd(
     if not script_key_from_cmd(base_cmd):
         return
     path = root / ".agents" / "state" / "inflight_cmds.json"
-    data = _read_json(path)
-    state: dict[str, Any] = data if isinstance(data, dict) else {}
-    pruned = {
-        k: v
-        for k, v in state.items()
-        if isinstance(v, dict)
-        and isinstance(v.get("ts_epoch"), (int, float))
-        and (now_epoch - float(v["ts_epoch"])) <= 86_400
-    }
-    entry = {"cmd": cmd, "ts_epoch": now_epoch}
-    if call_id:
-        pruned[f"id:{call_id}"] = entry
-    pruned[f"hash:{_cmd_hash(base_cmd)}"] = entry
-    if isinstance(data, dict) and pruned == data:
-        return
-    _atomic_write_json(path, pruned)
+    with _exclusive_state_lock(_inflight_lock_path(root)):
+        data = _read_json(path)
+        state: dict[str, Any] = data if isinstance(data, dict) else {}
+        pruned = {
+            k: v
+            for k, v in state.items()
+            if isinstance(v, dict)
+            and isinstance(v.get("ts_epoch"), (int, float))
+            and (now_epoch - float(v["ts_epoch"])) <= 86_400
+        }
+        entry = {
+            "cmd": cmd[:_MAX_RECEIPT_CMD_CHARS],
+            "cmd_sha256": _sha256_text(cmd),
+            "ts_epoch": now_epoch,
+        }
+        if call_id:
+            pruned[f"id:{call_id}"] = entry
+        pruned[f"hash:{_cmd_hash(base_cmd)}"] = entry
+        if isinstance(data, dict) and pruned == data:
+            return
+        _atomic_write_json(path, pruned)
 
 
 def record_canary_receipt(
@@ -734,23 +921,25 @@ def record_canary_receipt(
                 break
 
     inflight_path = root / ".agents" / "state" / "inflight_cmds.json"
-    inflight = _read_json(inflight_path)
-    if isinstance(inflight, dict):
-        changed = False
-        id_key = f"id:{call_id}" if call_id else ""
-        h_key = f"hash:{_cmd_hash(_strip_exported_prefix(cmd, req_env))}"
-        hit = inflight.pop(id_key, None) if id_key else None
-        if hit is not None:
-            changed = True
-            inflight.pop(h_key, None)
-        else:
-            hit = inflight.pop(h_key, None)
-            if hit is not None:
-                changed = True
-        if duration_sec is None and isinstance(hit, dict) and isinstance(hit.get("ts_epoch"), (int, float)):
-            duration_sec = max(0.0, now_epoch - float(hit["ts_epoch"]))
-        if changed:
-            _atomic_write_json(inflight_path, inflight)
+    if inflight_path.is_file():
+        with _exclusive_state_lock(_inflight_lock_path(root)):
+            inflight = _read_json(inflight_path)
+            if isinstance(inflight, dict):
+                changed = False
+                id_key = f"id:{call_id}" if call_id else ""
+                h_key = f"hash:{_cmd_hash(_strip_exported_prefix(cmd, req_env))}"
+                hit = inflight.pop(id_key, None) if id_key else None
+                if hit is not None:
+                    changed = True
+                    inflight.pop(h_key, None)
+                else:
+                    hit = inflight.pop(h_key, None)
+                    if hit is not None:
+                        changed = True
+                if duration_sec is None and isinstance(hit, dict) and isinstance(hit.get("ts_epoch"), (int, float)):
+                    duration_sec = max(0.0, now_epoch - float(hit["ts_epoch"]))
+                if changed:
+                    _atomic_write_json(inflight_path, inflight)
 
     if duration_sec is None:
         duration_sec = 0.0
@@ -773,14 +962,35 @@ def record_canary_receipt(
         if exit_code == 0 and payload.get("error"):
             exit_code = 1
 
-    globs = cfg.watched_source_globs
-    tree_digest = compute_tree_digest(root, globs) if globs else ""
     script_key = script_key_from_cmd(cmd)
     units = extract_units_from_cmd(cmd)
     sec_per_unit = round(duration_sec / max(1, units), 4)
+    cmd_sha256 = _sha256_text(cmd)
+    truncated_cmd = cmd[:_MAX_RECEIPT_CMD_CHARS]
+
+    if _is_trivial_readonly_shell_inspection(cmd, cfg):
+        receipt_skip: dict[str, Any] = {
+            "cmd": truncated_cmd,
+            "cmd_sha256": cmd_sha256,
+            "script_key": script_key,
+            "duration_sec": round(duration_sec, 4),
+            "units": units,
+            "measured_sec_per_unit": sec_per_unit,
+            "exit_code": exit_code,
+            "tree_digest": "",
+            "ts": fmt_iso_utc(now_dt),
+            "ts_epoch": round(now_epoch, 6),
+        }
+        if transcript_path:
+            receipt_skip["transcript_path"] = transcript_path
+        return receipt_skip
+
+    globs = cfg.watched_source_globs
+    tree_digest = compute_tree_digest(root, globs) if globs else ""
 
     receipt: dict[str, Any] = {
-        "cmd": cmd,
+        "cmd": truncated_cmd,
+        "cmd_sha256": cmd_sha256,
         "script_key": script_key,
         "duration_sec": round(duration_sec, 4),
         "units": units,
@@ -788,32 +998,37 @@ def record_canary_receipt(
         "exit_code": exit_code,
         "tree_digest": tree_digest,
         "ts": fmt_iso_utc(now_dt),
+        "ts_epoch": round(now_epoch, 6),
     }
     if transcript_path:
         receipt["transcript_path"] = transcript_path
 
     receipts_path = root / ".agents" / "state" / "canary_receipts.json"
-    existing = _read_json(receipts_path)
-    if isinstance(existing, dict):
-        receipts_list: list[dict[str, Any]] = (
-            existing["receipts"] if isinstance(existing.get("receipts"), list) else []
-        )
-        by_script: dict[str, Any] = (
-            existing["by_script"] if isinstance(existing.get("by_script"), dict) else {}
-        )
-    elif isinstance(existing, list):
-        receipts_list = existing
-        by_script = {}
-    else:
-        receipts_list = []
-        by_script = {}
+    with _exclusive_state_lock(_canary_receipts_lock_path(root)):
+        existing = _read_json(receipts_path)
+        if isinstance(existing, dict):
+            receipts_list: list[dict[str, Any]] = (
+                existing["receipts"] if isinstance(existing.get("receipts"), list) else []
+            )
+            by_script: dict[str, Any] = (
+                dict(existing["by_script"]) if isinstance(existing.get("by_script"), dict) else {}
+            )
+        elif isinstance(existing, list):
+            receipts_list = existing
+            by_script = {}
+        else:
+            receipts_list = []
+            by_script = {}
 
-    receipts_list.append(receipt)
-    if len(receipts_list) > 200:
-        receipts_list = receipts_list[-200:]
-    if script_key and exit_code == 0:
-        by_script[script_key] = receipt
-    _atomic_write_json(receipts_path, {"receipts": receipts_list, "by_script": by_script})
+        receipts_list.append(receipt)
+        if len(receipts_list) > _MAX_CANARY_RECEIPTS:
+            receipts_list = receipts_list[-_MAX_CANARY_RECEIPTS:]
+        if script_key and exit_code == 0:
+            by_script[script_key] = receipt
+            if len(by_script) > _MAX_CANARY_BY_SCRIPT:
+                ordered_items = sorted(by_script.items(), key=_receipt_lru_sort_key)
+                by_script = dict(ordered_items[-_MAX_CANARY_BY_SCRIPT:])
+        _atomic_write_json(receipts_path, {"receipts": receipts_list, "by_script": by_script})
     return receipt
 
 
@@ -1450,3 +1665,472 @@ def check_ratchet_stall(
             "human-authorized `execution-governor record-ratchet --status reset` or [allow-ratchet]."
         )
     return None
+
+
+def probe_loop_state_path(root: Path) -> Path:
+    """Return `<root>/.agents/state/probe_loop_state.json`."""
+    return root / ".agents" / "state" / "probe_loop_state.json"
+
+
+def _probe_loop_lock_path(root: Path) -> Path:
+    return root / ".agents" / "state" / ".probe_loop_state.lock"
+
+
+def read_probe_loop_state(root: Path) -> dict[str, Any] | None:
+    """Read persisted repo-level campaign probe loop state if present and valid JSON."""
+    loaded = _read_json(probe_loop_state_path(root))
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _read_git_head_fast(root: Path) -> str:
+    """Resolve current git HEAD commit SHA via `.git/HEAD` files with `git rev-parse HEAD` fallback."""
+    git_entry = root / ".git"
+    git_dir: Path | None = None
+    common_dir: Path | None = None
+
+    try:
+        if git_entry.is_dir():
+            git_dir = git_entry
+            common_dir = git_entry
+        elif git_entry.is_file():
+            first_line = ""
+            with git_entry.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s:
+                        first_line = s
+                        break
+            if first_line.lower().startswith("gitdir:"):
+                raw_gd = first_line.split(":", 1)[1].strip()
+                if raw_gd:
+                    cand = Path(raw_gd)
+                    git_dir = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+                    commondir_file = git_dir / "commondir"
+                    if commondir_file.is_file():
+                        raw_cd = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        if raw_cd:
+                            cd_path = Path(raw_cd)
+                            common_dir = cd_path.resolve() if cd_path.is_absolute() else (git_dir / cd_path).resolve()
+                    if common_dir is None:
+                        common_dir = git_dir
+
+        if git_dir is not None:
+            head_file = git_dir / "HEAD"
+            if not head_file.is_file():
+                return ""
+            head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if not head_text:
+                return ""
+            if head_text.startswith("ref:"):
+                ref_name = head_text.split(":", 1)[1].strip()
+                if not ref_name:
+                    return ""
+                for base_dir in (git_dir, common_dir):
+                    if base_dir is None:
+                        continue
+                    ref_file = base_dir / ref_name
+                    if ref_file.is_file():
+                        val = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        if _HEX_SHA_RE.fullmatch(val):
+                            return val
+                if common_dir is not None:
+                    packed = common_dir / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            s = line.strip()
+                            if not s or s.startswith(("#", "^")):
+                                continue
+                            parts = s.split(None, 1)
+                            if len(parts) == 2 and parts[1].strip() == ref_name and _HEX_SHA_RE.fullmatch(parts[0]):
+                                return parts[0]
+            elif _HEX_SHA_RE.fullmatch(head_text):
+                return head_text
+    except OSError:
+        pass
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2.0,
+        )
+        out = proc.stdout.strip()
+        if proc.returncode == 0 and _HEX_SHA_RE.fullmatch(out):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _probe_dedup_key(cmd: str, required_env: dict[str, str] | None = None) -> str:
+    base_cmd = _strip_exported_prefix(cmd, required_env or {})
+    shell_src, _ = strip_heredoc_bodies(base_cmd)
+    norm_clauses: list[str] = []
+    for cl in _split_clauses_simple(shell_src):
+        toks = _strip_redirections(_tokenize_shell(cl))
+        inner, _ = unwrap_runner_tokens(toks)
+        if inner:
+            norm_clauses.append(" ".join(t.strip("\"'") for t in inner))
+    canonical = " && ".join(norm_clauses) if norm_clauses else base_cmd.strip()
+    return _sha256_text(canonical)[:24]
+
+
+def _is_campaign_counted_probe_cmd(
+    cmd: str,
+    cfg: HarnessConfig,
+    *,
+    force_heavy: bool = False,
+) -> bool:
+    if not cmd.strip():
+        return False
+    if _is_verification_cmd(cmd):
+        return False
+    if _is_readonly_python_introspection(cmd, cfg):
+        return False
+    if is_excluded_non_heavy_command(cmd) or is_dry_run_exempt_command(cmd) or is_fast_fail_exempt_command(cmd):
+        return False
+    if force_heavy:
+        return True
+    shell_src, _ = strip_heredoc_bodies(cmd)
+    if not shell_src.strip():
+        return False
+    for segment in _split_shell_segments(shell_src):
+        if _clause_is_record_ratchet(segment):
+            continue
+        entrypoints = extract_executed_entrypoints(segment)
+        non_excluded = [
+            ep
+            for ep in entrypoints
+            if not (
+                ep.is_excluded
+                or ep.is_passive
+                or ep.is_governor_admin
+                or ep.is_dry_run_exempt
+                or ep.is_fast_fail_exempt
+            )
+        ]
+        for ep in non_excluded:
+            if _clause_is_ratchet_exempt(ep.stage_text, cfg):
+                continue
+            if ep.used_reserve_run or matches_heavy_command(ep.stage_text, cfg):
+                return True
+    return False
+
+
+def _is_state_only_path(root: Path, target_path: str) -> tuple[bool, str]:
+    if not target_path or not target_path.strip():
+        return True, ""
+    norm = target_path.strip().replace("\\", "/")
+    try:
+        root_res = root.resolve()
+        p = Path(norm).expanduser()
+        resolved_p = p.resolve() if p.is_absolute() else (root_res / p).resolve()
+        rel = resolved_p.relative_to(root_res).as_posix()
+    except (OSError, ValueError):
+        rel = norm.lstrip("./")
+    rel_low = rel.lower()
+    is_state = (
+        rel_low == ".agents/state"
+        or rel_low.startswith(".agents/state/")
+        or "/.agents/state/" in rel_low
+    )
+    return is_state, rel
+
+
+def reset_probe_loop_state(
+    root: Path,
+    cfg: HarnessConfig | None = None,
+    *,
+    reason: str = "manual_reset",
+    user_input: str = "",
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Reset persisted repo-level campaign probe counter to `0` under an exclusive state lock."""
+    cur_dt = utc_now(now_dt)
+    ts_str = fmt_iso_utc(cur_dt)
+    globs = cfg.watched_source_globs if cfg is not None else ()
+    tree_digest = compute_tree_digest(root, globs) if globs else ""
+    git_head = _read_git_head_fast(root)
+    cleaned_user = user_input.strip()
+    user_sha = _sha256_text(cleaned_user) if cleaned_user else ""
+    cleared_sha = user_sha if (user_sha and has_human_probe_clearance(cleaned_user)) else ""
+
+    with _exclusive_state_lock(_probe_loop_lock_path(root)):
+        state: dict[str, Any] = {
+            "consecutive_unedited_heavy_probes": 0,
+            "tree_digest": tree_digest,
+            "git_head": git_head,
+            "user_input_sha256": user_sha,
+            "cleared_user_input_sha256": cleared_sha,
+            "last_reset_reason": reason,
+            "last_reset_at_utc": ts_str,
+            "updated_at_utc": ts_str,
+            "recent_probes": [],
+            "pending_reserve_dedup": [],
+        }
+        _atomic_write_json(probe_loop_state_path(root), state)
+        return state
+
+
+def record_campaign_probe_run(
+    root: Path,
+    cfg: HarnessConfig,
+    cmd: str,
+    *,
+    source: str = "post_tool",
+    dedup_key: str = "",
+    transcript_path: str = "",
+    direct_user_input: str = "",
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Atomically record a counted heavy probe in `.agents/state/probe_loop_state.json` with auto-reset & dedup."""
+    if cfg.effective_max_campaign_unedited_probes <= 0:
+        return None
+    cur_dt = utc_now(now_dt)
+    now_epoch = cur_dt.timestamp()
+    ts_str = fmt_iso_utc(cur_dt)
+    globs = cfg.watched_source_globs
+    tree_digest = compute_tree_digest(root, globs) if globs else ""
+    git_head = _read_git_head_fast(root)
+    eff_human = resolve_effective_human_turn_input(
+        direct_user_input=direct_user_input,
+        transcript_path=transcript_path,
+    )
+    cur_user_sha = _sha256_text(eff_human) if eff_human else ""
+    eff_dedup = dedup_key or _probe_dedup_key(cmd, cfg.required_env_dict)
+
+    with _exclusive_state_lock(_probe_loop_lock_path(root)):
+        existing = read_probe_loop_state(root)
+        count = _safe_nonneg_int(existing, "consecutive_unedited_heavy_probes") if isinstance(existing, dict) else 0
+        prev_digest = str(existing.get("tree_digest") or "") if isinstance(existing, dict) else ""
+        prev_head = str(existing.get("git_head") or "") if isinstance(existing, dict) else ""
+        prev_user_sha = str(existing.get("user_input_sha256") or "") if isinstance(existing, dict) else ""
+        cleared_user_sha = str(existing.get("cleared_user_input_sha256") or "") if isinstance(existing, dict) else ""
+        last_reset_reason = str(existing.get("last_reset_reason") or "") if isinstance(existing, dict) else ""
+        last_reset_at = str(existing.get("last_reset_at_utc") or "") if isinstance(existing, dict) else ""
+
+        raw_recent = existing.get("recent_probes") if isinstance(existing, dict) else None
+        recent_probes: list[dict[str, Any]] = (
+            [entry for entry in raw_recent if isinstance(entry, dict)] if isinstance(raw_recent, list) else []
+        )
+        raw_pending = existing.get("pending_reserve_dedup") if isinstance(existing, dict) else None
+        pending_dedup: list[dict[str, Any]] = []
+        if isinstance(raw_pending, list):
+            for entry in raw_pending:
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("key"), str)
+                    and isinstance(entry.get("ts_epoch"), (int, float))
+                    and (now_epoch - float(entry["ts_epoch"])) <= 3600.0
+                ):
+                    pending_dedup.append(entry)
+
+        if source == "post_tool" and eff_dedup:
+            match_idx = next(
+                (idx for idx, entry in enumerate(pending_dedup) if entry.get("key") == eff_dedup),
+                -1,
+            )
+            if match_idx != -1:
+                pending_dedup.pop(match_idx)
+                eff_user_sha = prev_user_sha or cur_user_sha
+                eff_cleared_sha = cleared_user_sha
+                if not prev_user_sha and cur_user_sha and has_human_probe_clearance(eff_human):
+                    eff_cleared_sha = cur_user_sha
+                dedup_state: dict[str, Any] = {
+                    "consecutive_unedited_heavy_probes": count,
+                    "tree_digest": prev_digest or tree_digest,
+                    "git_head": prev_head or git_head,
+                    "user_input_sha256": eff_user_sha,
+                    "cleared_user_input_sha256": eff_cleared_sha,
+                    "last_reset_reason": last_reset_reason,
+                    "last_reset_at_utc": last_reset_at,
+                    "updated_at_utc": ts_str,
+                    "recent_probes": recent_probes[-10:],
+                    "pending_reserve_dedup": pending_dedup[-32:],
+                }
+                _atomic_write_json(probe_loop_state_path(root), dedup_state)
+                return dedup_state
+
+        reset_reason = ""
+        if isinstance(existing, dict) and count > 0:
+            if tree_digest and prev_digest and tree_digest != prev_digest:
+                reset_reason = "tree_digest_changed"
+            elif git_head and git_head != prev_head:
+                reset_reason = "git_head_changed"
+            elif cur_user_sha and prev_user_sha and cur_user_sha != prev_user_sha:
+                reset_reason = "user_input_changed"
+            elif cur_user_sha and cur_user_sha != cleared_user_sha and has_human_probe_clearance(eff_human):
+                reset_reason = "human_probe_clearance"
+
+        if reset_reason:
+            count = 0
+            recent_probes = []
+            last_reset_reason = reset_reason
+            last_reset_at = ts_str
+
+        count += 1
+        eff_user_sha = cur_user_sha or prev_user_sha
+        if cur_user_sha and has_human_probe_clearance(eff_human):
+            cleared_user_sha = cur_user_sha
+        elif reset_reason == "user_input_changed":
+            cleared_user_sha = ""
+
+        recent_probes.append(
+            {
+                "cmd": " ".join(cmd.strip().split())[:240],
+                "cmd_sha256": _sha256_text(cmd),
+                "source": source,
+                "ts": ts_str,
+            }
+        )
+        if len(recent_probes) > 10:
+            recent_probes = recent_probes[-10:]
+
+        if source == "reserve_run" and eff_dedup:
+            pending_dedup.append({"key": eff_dedup, "ts_epoch": round(now_epoch, 6)})
+            if len(pending_dedup) > 32:
+                pending_dedup = pending_dedup[-32:]
+
+        state: dict[str, Any] = {
+            "consecutive_unedited_heavy_probes": count,
+            "tree_digest": tree_digest,
+            "git_head": git_head,
+            "user_input_sha256": eff_user_sha,
+            "cleared_user_input_sha256": cleared_user_sha,
+            "last_reset_reason": last_reset_reason,
+            "last_reset_at_utc": last_reset_at,
+            "updated_at_utc": ts_str,
+            "recent_probes": recent_probes,
+            "pending_reserve_dedup": pending_dedup,
+        }
+        _atomic_write_json(probe_loop_state_path(root), state)
+        return state
+
+
+def record_post_tool_probe_run(
+    root: Path,
+    cfg: HarnessConfig,
+    cmd: str,
+    *,
+    duration_seconds: float | None = None,
+    exit_code: int | None = None,
+    transcript_path: str = "",
+    direct_user_input: str = "",
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Record counted heavy probes in PostToolUse (deduplicating against `reserve_run` launches)."""
+    if cfg.effective_max_campaign_unedited_probes <= 0:
+        return None
+    if (
+        exit_code is not None
+        and int(exit_code) != 0
+        and duration_seconds is not None
+        and cfg.min_ratchet_heavy_duration_seconds > 0.0
+        and float(duration_seconds) < cfg.min_ratchet_heavy_duration_seconds
+    ):
+        return None
+    if not _is_campaign_counted_probe_cmd(cmd, cfg):
+        return None
+    return record_campaign_probe_run(
+        root,
+        cfg,
+        cmd,
+        source="post_tool",
+        dedup_key=_probe_dedup_key(cmd, cfg.required_env_dict),
+        transcript_path=transcript_path,
+        direct_user_input=direct_user_input,
+        now_dt=now_dt,
+    )
+
+
+def record_post_tool_source_edit_reset(
+    root: Path,
+    cfg: HarnessConfig,
+    target_path: str,
+    *,
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Auto-reset `.agents/state/probe_loop_state.json` when a non-state source file edit completes."""
+    if not probe_loop_state_path(root).is_file():
+        return None
+    is_state, rel = _is_state_only_path(root, target_path)
+    if is_state:
+        return None
+    return reset_probe_loop_state(
+        root,
+        cfg,
+        reason=f"source_edit:{rel}",
+        now_dt=now_dt,
+    )
+
+
+def check_campaign_probe_loop_breaker(
+    cmd: str,
+    root: Path,
+    cfg: HarnessConfig,
+    *,
+    transcript_path: str = "",
+    direct_user_input: str = "",
+    now_dt: dt.datetime | None = None,
+) -> str | None:
+    """Enforce persistent repo-level cross-worker unedited heavy-probe ceiling with fast-path bypass."""
+    cap = cfg.effective_max_campaign_unedited_probes
+    if cap <= 0:
+        return None
+    if not probe_loop_state_path(root).is_file():
+        return None
+
+    state = read_probe_loop_state(root)
+    if not isinstance(state, dict):
+        return None
+    count = _safe_nonneg_int(state, "consecutive_unedited_heavy_probes")
+    if count < cap:
+        return None
+
+    if not _is_campaign_counted_probe_cmd(cmd, cfg):
+        return None
+
+    globs = cfg.watched_source_globs
+    cur_digest = compute_tree_digest(root, globs) if globs else ""
+    prev_digest = str(state.get("tree_digest") or "")
+    if cur_digest and prev_digest and cur_digest != prev_digest:
+        reset_probe_loop_state(root, cfg, reason="tree_digest_changed", now_dt=now_dt)
+        return None
+
+    cur_head = _read_git_head_fast(root)
+    prev_head = str(state.get("git_head") or "")
+    if cur_head and cur_head != prev_head:
+        reset_probe_loop_state(root, cfg, reason="git_head_changed", now_dt=now_dt)
+        return None
+
+    eff_human = resolve_effective_human_turn_input(
+        direct_user_input=direct_user_input,
+        transcript_path=transcript_path,
+    )
+    cur_user_sha = _sha256_text(eff_human) if eff_human else ""
+    prev_user_sha = str(state.get("user_input_sha256") or "")
+    cleared_user_sha = str(state.get("cleared_user_input_sha256") or "")
+
+    if has_turn_probe_bypass_token(eff_human):
+        reset_probe_loop_state(root, cfg, reason="human_bypass_token", user_input=eff_human, now_dt=now_dt)
+        return None
+    if cur_user_sha and cur_user_sha != cleared_user_sha and has_human_probe_clearance(eff_human):
+        reset_probe_loop_state(root, cfg, reason="human_probe_clearance", user_input=eff_human, now_dt=now_dt)
+        return None
+    if cur_user_sha and prev_user_sha and cur_user_sha != prev_user_sha:
+        reset_probe_loop_state(root, cfg, reason="user_input_changed", user_input=eff_human, now_dt=now_dt)
+        return None
+
+    raw_recent = state.get("recent_probes")
+    recent_list = [e for e in raw_recent if isinstance(e, dict) and e.get("cmd")] if isinstance(raw_recent, list) else []
+    recent_str = "; ".join(f"`{str(e['cmd'])[:80]}`" for e in recent_list[-3:])
+    recent_note = f" Recent probes: {recent_str}." if recent_str else ""
+    return (
+        f"Execution Governor [solo_loop.campaign_circuit_breaker]: {count} consecutive unedited "
+        f"heavy probes ran across workers or sessions without a source edit, git HEAD change, or "
+        f"new human instruction (cap: {cap}).{recent_note} Edit source code, report findings for "
+        "human clearance (`continue`, `proceed`, `[allow-probes]`), or run "
+        "`execution-governor reset-probe-loop`."
+    )

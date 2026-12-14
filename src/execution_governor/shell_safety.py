@@ -103,6 +103,7 @@ _HOOK_NON_BLOCKING_ARGS: frozenset[str] = frozenset(
         "digest",
         "explain",
         "record-ratchet",
+        "reset-probe-loop",
     }
 )
 _PY_TERMINAL_OPT_TOKENS: frozenset[str] = frozenset(
@@ -691,6 +692,30 @@ def strip_heredoc_bodies(cmd: str) -> tuple[str, list[str]]:
         shell_lines.append(line)
         active_delims.extend(_find_unquoted_heredoc_delims(line))
     return "\n".join(shell_lines), heredoc_bodies
+
+
+def _strip_heredoc_blocks(cmd: str) -> tuple[str, list[str]]:
+    """Split shell command into `(shell_source_without_heredocs, list_of_heredoc_body_blocks)`."""
+    shell_lines: list[str] = []
+    heredoc_blocks: list[str] = []
+    active_delims: list[tuple[str, bool]] = []
+    cur_lines: list[str] = []
+    for line in cmd.splitlines():
+        if active_delims:
+            delim, allow_tabs = active_delims[0]
+            candidate = line.lstrip("\t") if allow_tabs else line
+            if candidate.strip() == delim:
+                active_delims.pop(0)
+                heredoc_blocks.append("\n".join(cur_lines))
+                cur_lines = []
+            else:
+                cur_lines.append(candidate)
+            continue
+        shell_lines.append(line)
+        active_delims.extend(_find_unquoted_heredoc_delims(line))
+    if active_delims and cur_lines:
+        heredoc_blocks.append("\n".join(cur_lines))
+    return "\n".join(shell_lines), heredoc_blocks
 
 
 def _split_shell_segments(shell_src: str) -> list[str]:
@@ -3312,6 +3337,112 @@ def resolve_ratchet_clearance(
     )
 
 
+_PROBE_BYPASS_TOKEN_RE = re.compile(
+    r"\[(?:allow-probes|reset-probe-loop|reset-probes|allow-ratchet|bypass-governor)\]",
+    re.IGNORECASE,
+)
+_PROBE_CLEARANCE_PHRASE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"continue|proceed|allow\s+probes?|reset\s+probes?(?:\s+loop)?|keep\s+probing|resume\s+probing"
+    r")(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
+def has_turn_probe_bypass_token(user_input: str) -> bool:
+    """Return True when genuine human text grants explicit bracketed probe/governor bypass clearance."""
+    if not user_input or not user_input.strip():
+        return False
+    cleaned_human = _clean_human_text(user_input)
+    if not cleaned_human:
+        return False
+    cleaned = _strip_ratchet_code_spans(cleaned_human)
+    if not cleaned.strip():
+        return False
+    for match in _PROBE_BYPASS_TOKEN_RE.finditer(cleaned):
+        if not _is_negated_ratchet_clearance(cleaned, match.start()):
+            return True
+    return False
+
+
+def has_human_probe_clearance(user_input: str) -> bool:
+    """Return True when genuine human text grants probe-loop clearance (tokens or plain English)."""
+    if not user_input or not user_input.strip():
+        return False
+    if has_turn_probe_bypass_token(user_input) or has_human_ratchet_clearance(user_input):
+        return True
+    cleaned_human = _clean_human_text(user_input)
+    if not cleaned_human:
+        return False
+    cleaned = _strip_ratchet_code_spans(cleaned_human)
+    if not cleaned.strip():
+        return False
+    for match in _PROBE_CLEARANCE_PHRASE_RE.finditer(cleaned):
+        if not _is_negated_ratchet_clearance(cleaned, match.start()):
+            return True
+    return False
+
+
+def resolve_effective_human_turn_input(
+    *,
+    direct_user_input: str = "",
+    transcript_path: str = "",
+    turn_context: TurnContext | None = None,
+    max_hops: int = _MAX_PARENT_CLEARANCE_HOPS,
+) -> str:
+    """Resolve active human turn input, walking parent transcripts (`sender=<uuid>`) for swarm workers."""
+    tpath: Path | None = None
+    if transcript_path:
+        cand = Path(transcript_path).expanduser()
+        try:
+            if cand.is_file():
+                tpath = cand
+        except OSError:
+            tpath = None
+
+    if tpath is not None:
+        is_worker, parent_id = _inspect_transcript_worker_lineage(tpath)
+        ctx = turn_context if turn_context is not None else turn_context_from_transcript(str(tpath))
+        if is_worker:
+            if ctx.has_human_rows and ctx.user_input.strip():
+                return ctx.user_input.strip()
+            if parent_id is None:
+                return ""
+            try:
+                visited: set[Path] = {tpath.expanduser().resolve()}
+            except OSError:
+                visited = set()
+            current_path = tpath
+            next_parent_id: str | None = parent_id
+            for _hop in range(max_hops):
+                if not next_parent_id:
+                    return ""
+                parent_path = _resolve_parent_transcript_path(current_path, next_parent_id)
+                if parent_path is None:
+                    return ""
+                try:
+                    parent_resolved = parent_path.resolve()
+                except OSError:
+                    return ""
+                if parent_resolved in visited:
+                    return ""
+                visited.add(parent_resolved)
+                parent_ctx = turn_context_from_transcript(str(parent_path))
+                if parent_ctx.has_human_rows and parent_ctx.user_input.strip():
+                    return parent_ctx.user_input.strip()
+                parent_is_worker, grandparent_id = _inspect_transcript_worker_lineage(parent_path)
+                if not parent_is_worker or not grandparent_id:
+                    return ""
+                current_path = parent_path
+                next_parent_id = grandparent_id
+            return ""
+
+        eff_input, _ = combine_turn_window(direct_user_input, ctx, clean_direct=True)
+        return eff_input.strip()
+
+    return _clean_human_text(direct_user_input) if direct_user_input else ""
+
+
 def _inspect_ratchet_override_tokens(
     tokens: list[str],
     *,
@@ -3609,7 +3740,7 @@ def check_ratchet_self_override(
     if not cmd.strip():
         return None
     low_cmd = cmd.lower()
-    if "ratchet" not in low_cmd and "allow" not in low_cmd:
+    if "ratchet" not in low_cmd and "[allow-" not in low_cmd and "--allow-" not in low_cmd:
         return None
     shell_src, _ = strip_heredoc_bodies(cmd)
     if not shell_src.strip():
@@ -3953,6 +4084,1141 @@ def check_protected_dir_delete_edit(
     return None
 
 
+_READONLY_FORBIDDEN_ROOT_MODULES: frozenset[str] = frozenset(
+    {
+        "subprocess",
+        "shutil",
+        "socket",
+        "http",
+        "urllib",
+        "requests",
+        "httpx",
+        "aiohttp",
+        "multiprocessing",
+        "concurrent",
+        "threading",
+        "ctypes",
+        "pty",
+        "pexpect",
+        "webbrowser",
+        "ftplib",
+        "smtplib",
+        "telnetlib",
+        "xmlrpc",
+        "sqlite3",
+        "psycopg",
+        "psycopg2",
+        "pymongo",
+        "redis",
+        "sqlalchemy",
+        "tempfile",
+        "pickle",
+        "marshal",
+        "shelve",
+        "torch",
+        "tensorflow",
+        "jax",
+        "sklearn",
+        "lightgbm",
+        "xgboost",
+        "catboost",
+        "statsmodels",
+        "optuna",
+        "ray",
+        "dask",
+        "joblib",
+        "mlflow",
+        "wandb",
+        "boto3",
+        "paramiko",
+        "fabric",
+        "pika",
+        "kafka",
+        "celery",
+        "pytest",
+        "unittest",
+    }
+)
+_READONLY_FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
+    "scipy.optimize",
+    "scipy.stats",
+)
+_READONLY_POSITIVE_BUILTINS: frozenset[str] = frozenset({"dir", "getattr", "vars", "hasattr"})
+_READONLY_SAFE_BUILTINS: frozenset[str] = frozenset(
+    {
+        "print",
+        "len",
+        "sorted",
+        "list",
+        "dict",
+        "set",
+        "tuple",
+        "frozenset",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "repr",
+        "type",
+        "isinstance",
+        "issubclass",
+        "enumerate",
+        "zip",
+        "range",
+        "min",
+        "max",
+        "sum",
+        "any",
+        "all",
+        "abs",
+        "round",
+        "chr",
+        "ord",
+        "hex",
+        "oct",
+        "bin",
+        "id",
+        "hash",
+        "iter",
+        "next",
+        "reversed",
+        "slice",
+        "format",
+        "callable",
+        "object",
+    }
+)
+_READONLY_INSPECT_CALLS: frozenset[str] = frozenset(
+    {
+        "getsource",
+        "getsourcelines",
+        "getfile",
+        "getsourcefile",
+        "getabsfile",
+        "getmodule",
+        "signature",
+        "getmembers",
+        "getmembers_static",
+        "getdoc",
+        "getcomments",
+        "getargvalues",
+        "getfullargspec",
+        "getclosurevars",
+        "getclasstree",
+        "getmro",
+        "ismodule",
+        "isclass",
+        "ismethod",
+        "isfunction",
+        "isbuiltin",
+        "isroutine",
+        "isabstract",
+        "isdatadescriptor",
+        "isgetsetdescriptor",
+        "ismemberdescriptor",
+        "iscoroutinefunction",
+        "isasyncgenfunction",
+        "isgeneratorfunction",
+        "unwrap",
+        "cleandoc",
+        "currentframe",
+    }
+)
+_READONLY_AST_CALLS: frozenset[str] = frozenset(
+    {
+        "parse",
+        "walk",
+        "dump",
+        "literal_eval",
+        "get_docstring",
+        "get_source_segment",
+        "iter_child_nodes",
+        "iter_fields",
+        "unparse",
+    }
+)
+_READONLY_POSITIVE_METHODS: frozenset[str] = frozenset(
+    {
+        "read_text",
+        "read_bytes",
+        "glob",
+        "rglob",
+        "stat",
+        "lstat",
+        "resolve",
+        "iterdir",
+        "exists",
+        "is_file",
+        "is_dir",
+        "is_symlink",
+        "collect_schema",
+    }
+)
+_READONLY_SUPPORTING_METHODS: frozenset[str] = frozenset(
+    {
+        "items",
+        "keys",
+        "values",
+        "get",
+        "copy",
+        "count",
+        "index",
+        "split",
+        "rsplit",
+        "splitlines",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "title",
+        "capitalize",
+        "casefold",
+        "startswith",
+        "endswith",
+        "find",
+        "rfind",
+        "join",
+        "format",
+        "encode",
+        "decode",
+        "isdigit",
+        "isalpha",
+        "isalnum",
+        "isspace",
+        "isupper",
+        "islower",
+        "partition",
+        "rpartition",
+        "removeprefix",
+        "removesuffix",
+        "append",
+        "extend",
+        "sort",
+        "add",
+        "group",
+        "groups",
+        "groupdict",
+        "span",
+        "relative_to",
+        "with_suffix",
+        "with_name",
+        "as_posix",
+        "match",
+        "search",
+        "findall",
+        "finditer",
+        "fullmatch",
+        "most_common",
+    }
+)
+_READONLY_REJECTED_METHODS: frozenset[str] = frozenset(
+    {
+        "replace",
+        "rename",
+        "unlink",
+        "rmdir",
+        "mkdir",
+        "touch",
+        "chmod",
+        "lchmod",
+        "symlink_to",
+        "hardlink_to",
+        "write",
+        "writelines",
+        "write_text",
+        "write_bytes",
+        "dump",
+        "save",
+        "collect",
+        "fetch",
+        "read_table",
+        "read_pandas",
+        "read_parquet",
+        "read_csv",
+        "read_row_group",
+        "read_row_groups",
+        "iter_batches",
+        "run",
+        "call",
+        "check_call",
+        "check_output",
+        "Popen",
+        "system",
+        "popen",
+        "execute",
+        "executemany",
+        "executescript",
+        "commit",
+    }
+)
+_READONLY_REJECTED_METHOD_PREFIXES: tuple[str, ...] = (
+    "write_",
+    "to_",
+    "sink_",
+    "save_",
+    "eval",
+    "_eval",
+    "fit",
+    "train",
+    "predict",
+    "backtest",
+    "simulate",
+    "optimize",
+)
+_READONLY_ALLOWED_SHELL_HELPERS: frozenset[str] = frozenset(
+    {
+        "cd",
+        "pwd",
+        "export",
+        "unset",
+        "true",
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "wc",
+        "nl",
+        "cat",
+        "ls",
+        "stat",
+        "echo",
+        "printf",
+    }
+)
+_READONLY_OPEN_MODES: frozenset[str] = frozenset({"r", "rt", "tr", "rb", "br", "rU", "Ur"})
+_OUTCOME_SWEEP_REFLECTION_BUILTINS: frozenset[str] = frozenset(
+    {
+        "dir",
+        "getattr",
+        "hasattr",
+        "vars",
+        "type",
+        "repr",
+        "str",
+        "print",
+        "isinstance",
+        "issubclass",
+        "id",
+        "len",
+        "sorted",
+        "list",
+        "tuple",
+        "set",
+        "dict",
+    }
+)
+_OUTCOME_SWEEP_PASSIVE_METHODS: frozenset[str] = frozenset(
+    {
+        "read_text",
+        "read_bytes",
+        "read_parquet_schema",
+        "read_schema",
+        "read_metadata",
+        "collect_schema",
+        "glob",
+        "rglob",
+        "stat",
+        "lstat",
+        "resolve",
+        "exists",
+        "is_file",
+        "is_dir",
+        "open",
+        "items",
+        "keys",
+        "values",
+        "get",
+        "startswith",
+        "endswith",
+        "split",
+        "join",
+        "format",
+        "strip",
+        "lower",
+        "upper",
+        "append",
+        "extend",
+    }
+)
+_COMPUTE_CALL_NAME_RE = re.compile(
+    r"(?:^|_)(?:eval\w*|fit\w*|train\w*|predict\w*|backtest\w*|simulat\w*|optimiz\w*|"
+    r"score|scoring|benchmark\w*|sweep\w*|calibrat\w*|forecast\w*|infer\w*|compute\w*|run_\w+)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+def _has_unquoted_file_write_redirect(shell_src: str) -> bool:
+    in_s = False
+    in_d = False
+    esc = False
+    i = 0
+    n = len(shell_src)
+    while i < n:
+        ch = shell_src[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if not in_s and ch == "\\":
+            esc = True
+            i += 1
+            continue
+        if not in_d and ch == "'":
+            in_s = not in_s
+            i += 1
+            continue
+        if not in_s and ch == '"':
+            in_d = not in_d
+            i += 1
+            continue
+        if not in_s and not in_d:
+            if ch == "#" and (i == 0 or shell_src[i - 1].isspace() or shell_src[i - 1] in ";|&("):
+                nl = shell_src.find("\n", i)
+                if nl == -1:
+                    break
+                i = nl + 1
+                continue
+            is_amp_gt = ch == "&" and i + 1 < n and shell_src[i + 1] == ">"
+            if ch == ">" or is_amp_gt:
+                j = i + 2 if is_amp_gt else i + 1
+                if j < n and shell_src[j] in (">", "|"):
+                    j += 1
+                if not is_amp_gt and j < n and shell_src[j] == "&":
+                    k = j + 1
+                    if k < n and (shell_src[k].isdigit() or shell_src[k] == "-"):
+                        i = k + 1
+                        continue
+                while j < n and shell_src[j] in (" ", "\t"):
+                    j += 1
+                target_chars: list[str] = []
+                tq_s = False
+                tq_d = False
+                while j < n:
+                    tc = shell_src[j]
+                    if not tq_s and not tq_d and (tc.isspace() or tc in ";|&()<>"):
+                        break
+                    if not tq_d and tc == "'":
+                        tq_s = not tq_s
+                        j += 1
+                        continue
+                    if not tq_s and tc == '"':
+                        tq_d = not tq_d
+                        j += 1
+                        continue
+                    target_chars.append(tc)
+                    j += 1
+                target = "".join(target_chars).strip()
+                if target not in ("/dev/null", "NUL", "nul"):
+                    return True
+                i = j
+                continue
+        i += 1
+    return False
+
+
+def _extract_python_stage_inline_source(
+    inner: Sequence[str],
+    stage_blocks: Sequence[str],
+    piped_blocks: Sequence[str],
+) -> tuple[list[str], bool]:
+    """Return `(sources, is_inline_stage)` for an unwrapped Python command stage."""
+    if not inner or not _is_python_bin(inner[0]):
+        return [], False
+    i = _consume_python_startup_flags(inner, 1)
+    if i >= len(inner):
+        if stage_blocks:
+            return list(stage_blocks), True
+        if piped_blocks:
+            return list(piped_blocks), True
+        return [], False
+
+    tok = inner[i]
+    tok_clean = tok.strip("\"'")
+    if tok_clean == "-c" and i + 1 < len(inner):
+        return [inner[i + 1]], True
+    if tok_clean.startswith("-c") and len(tok_clean) > 2:
+        return [tok_clean[2:]], True
+    if (
+        tok_clean.startswith("-")
+        and not tok_clean.startswith("--")
+        and tok_clean.endswith("c")
+        and set(tok_clean[1:-1]) <= _PY_SHORT_STARTUP_CHARS
+        and i + 1 < len(inner)
+    ):
+        return [inner[i + 1]], True
+    if tok_clean == "-":
+        if stage_blocks:
+            return list(stage_blocks), True
+        if piped_blocks:
+            return list(piped_blocks), True
+        return [], False
+    return [], False
+
+
+def _extract_inline_python_sources_and_stages(
+    cmd: str,
+    *,
+    _depth: int = 0,
+) -> tuple[list[str], bool, bool]:
+    """Extract inline Python source blocks and report `(sources, all_stages_readonly_compatible, saw_reserve_run)`."""
+    shell_src, heredoc_blocks = _strip_heredoc_blocks(cmd)
+    if not shell_src.strip():
+        return [], False, False
+
+    sources: list[str] = []
+    all_readonly_compat = True
+    saw_reserve_run = False
+    heredoc_idx = 0
+
+    for segment in _split_shell_segments(shell_src):
+        prev_cat_blocks: list[str] = []
+        prev_piped_payload: str | None = None
+        for stage in _split_pipeline_stages(segment):
+            n_delims = len(_find_unquoted_heredoc_delims(stage))
+            stage_blocks = heredoc_blocks[heredoc_idx : heredoc_idx + n_delims]
+            heredoc_idx += n_delims
+
+            raw_tokens = tokenize_shell_words(stage)
+            toks = _strip_redirections(raw_tokens)
+            inner, used_reserve_run, _used_uv_run, is_cmd_lookup = _unwrap_execution_wrappers(toks)
+            if used_reserve_run:
+                saw_reserve_run = True
+            if not inner or inner[0].startswith("#"):
+                prev_cat_blocks = []
+                prev_piped_payload = None
+                continue
+            if is_cmd_lookup:
+                prev_cat_blocks = []
+                prev_piped_payload = None
+                continue
+
+            head_norm = _norm_bin_name(inner[0])
+            if head_norm in _SUBSHELL_BINS and _depth < 3:
+                sub_cmd, _sub_script = _extract_subshell_c_and_script(inner)
+                if sub_cmd is not None:
+                    sub_sources, sub_ro, sub_res = _extract_inline_python_sources_and_stages(
+                        sub_cmd, _depth=_depth + 1
+                    )
+                    sources.extend(sub_sources)
+                    if not sub_ro:
+                        all_readonly_compat = False
+                    if sub_res:
+                        saw_reserve_run = True
+                    prev_cat_blocks = []
+                    prev_piped_payload = None
+                    continue
+                all_readonly_compat = False
+                prev_cat_blocks = []
+                prev_piped_payload = None
+                continue
+
+            if _is_python_bin(inner[0]):
+                piped_list = list(prev_cat_blocks)
+                if not piped_list and prev_piped_payload is not None:
+                    piped_list = [prev_piped_payload]
+                stage_srcs, is_inline = _extract_python_stage_inline_source(
+                    inner, stage_blocks, piped_list
+                )
+                if is_inline:
+                    sources.extend(stage_srcs)
+                else:
+                    all_readonly_compat = False
+                prev_cat_blocks = []
+                prev_piped_payload = None
+                continue
+
+            if head_norm == "cat" and len(inner) == 1 and stage_blocks:
+                prev_cat_blocks = list(stage_blocks)
+                prev_piped_payload = None
+                continue
+
+            if head_norm not in _READONLY_ALLOWED_SHELL_HELPERS:
+                all_readonly_compat = False
+            prev_cat_blocks = []
+            prev_piped_payload = _extract_piped_shell_payload(inner)
+
+    return sources, all_readonly_compat, saw_reserve_run
+
+
+def _extract_inline_python_sources(cmd: str) -> list[str]:
+    """Extract inline Python source blocks (`-c`, heredoc, or piped `cat <<EOF`) executed by `cmd`."""
+    sources, _, _ = _extract_inline_python_sources_and_stages(cmd)
+    return sources
+
+
+def _parse_python_source_ast(src: str) -> ast.Module | None:
+    if not src.strip():
+        return None
+    try:
+        return ast.parse(src)
+    except SyntaxError:
+        stripped = src.strip()
+        if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+            try:
+                return ast.parse(stripped[1:-1])
+            except SyntaxError:
+                return None
+        return None
+
+
+def _is_readonly_open_call(node: ast.Call) -> bool:
+    """Return True iff an `open(...)` or `Path.open(...)` call uses a strictly read-only literal mode."""
+    mode_node: ast.expr | None = None
+    if len(node.args) >= 2:
+        mode_node = node.args[1]
+    for kw in node.keywords:
+        if kw.arg is None:
+            return False
+        if kw.arg == "mode":
+            if mode_node is not None:
+                return False
+            mode_node = kw.value
+    if mode_node is None:
+        return True
+    if not isinstance(mode_node, ast.Constant) or not isinstance(mode_node.value, str):
+        return False
+    mode_val = mode_node.value
+    if any(ch in mode_val for ch in ("w", "a", "x", "+")):
+        return False
+    return mode_val in _READONLY_OPEN_MODES
+
+
+def _resolve_dotted_module_attr(
+    node: ast.Attribute,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, tuple[str, str]],
+) -> tuple[str, str] | None:
+    """Resolve `mod.sub.attr` against imported module/symbol aliases into `(module_path, attr)`."""
+    parts: list[str] = [node.attr]
+    cur: ast.expr = node.value
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    root_name = cur.id
+    parts.reverse()
+    if root_name in module_aliases:
+        base_mod = module_aliases[root_name]
+        if len(parts) == 1:
+            return base_mod, parts[0]
+        return f"{base_mod}.{'.'.join(parts[:-1])}", parts[-1]
+    if root_name in symbol_aliases:
+        sym_mod, sym_name = symbol_aliases[root_name]
+        full_mod = f"{sym_mod}.{sym_name}" if sym_mod else sym_name
+        if len(parts) == 1:
+            return full_mod, parts[0]
+        return f"{full_mod}.{'.'.join(parts[:-1])}", parts[-1]
+    return None
+
+
+def _is_allowlisted_readonly_module_call(mod: str, attr: str) -> tuple[bool, bool, bool]:
+    """Return `(allowed, is_positive_introspection, is_polars_scan)` for `mod.attr(...)`."""
+    if mod == "inspect":
+        return (attr in _READONLY_INSPECT_CALLS, attr in _READONLY_INSPECT_CALLS, False)
+    if mod == "ast":
+        return (attr in _READONLY_AST_CALLS, attr in _READONLY_AST_CALLS, False)
+    if mod == "polars":
+        if attr == "read_parquet_schema":
+            return (True, True, False)
+        if attr in ("scan_parquet", "scan_ipc", "scan_ndjson", "scan_csv"):
+            return (True, False, True)
+        return (False, False, False)
+    if mod == "pyarrow.parquet":
+        ok = attr in ("read_schema", "read_metadata", "ParquetFile")
+        return (ok, ok, False)
+    if mod == "json":
+        if attr in ("load", "loads"):
+            return (True, True, False)
+        if attr == "dumps":
+            return (True, False, False)
+        return (False, False, False)
+    if mod in ("tomllib", "tomli"):
+        ok = attr in ("load", "loads")
+        return (ok, ok, False)
+    if mod == "yaml":
+        ok = attr in ("safe_load", "safe_load_all")
+        return (ok, ok, False)
+    if mod == "pathlib":
+        ok = attr in ("Path", "PurePath", "PurePosixPath", "PureWindowsPath")
+        return (ok, False, False)
+    if mod == "os":
+        if attr in ("listdir", "scandir", "stat", "lstat", "walk", "getcwd"):
+            return (True, True, False)
+        if attr == "getenv":
+            return (True, False, False)
+        return (False, False, False)
+    if mod == "os.path":
+        if attr in ("exists", "isfile", "isdir", "islink", "getsize", "getmtime", "realpath"):
+            return (True, True, False)
+        if attr in ("abspath", "normpath", "join", "dirname", "basename", "splitext", "relpath", "expanduser"):
+            return (True, False, False)
+        return (False, False, False)
+    if mod == "glob":
+        ok = attr in ("glob", "iglob")
+        return (ok, ok, False)
+    if mod == "importlib.util":
+        ok = attr == "find_spec"
+        return (ok, ok, False)
+    if mod == "importlib.metadata":
+        ok = attr in ("version", "distribution", "metadata", "files")
+        return (ok, ok, False)
+    if mod == "dataclasses":
+        ok = attr in ("fields", "is_dataclass")
+        return (ok, ok, False)
+    if mod == "typing":
+        ok = attr in ("get_type_hints", "get_origin", "get_args")
+        return (ok, ok, False)
+    if mod == "sys.path":
+        return (attr in ("insert", "append"), False, False)
+    if mod == "pprint":
+        return (attr in ("pprint", "pformat"), False, False)
+    if mod == "re":
+        return (attr in ("compile", "search", "match", "fullmatch", "findall", "finditer", "split"), False, False)
+    if mod == "collections":
+        return (attr in ("Counter", "defaultdict", "OrderedDict"), False, False)
+    if mod == "textwrap":
+        return (attr in ("dedent", "indent", "shorten"), False, False)
+    if mod == "itertools":
+        return (attr in ("islice", "chain"), False, False)
+    return (False, False, False)
+
+
+def _expr_is_direct_readonly_open(expr: ast.expr) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    if isinstance(expr.func, ast.Name) and expr.func.id == "open":
+        return _is_readonly_open_call(expr)
+    if isinstance(expr.func, ast.Attribute) and expr.func.attr == "open":
+        return _is_readonly_open_call(expr)
+    return False
+
+
+def _expr_is_parquet_file_ctor(
+    expr: ast.expr,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, tuple[str, str]],
+) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    if isinstance(expr.func, ast.Name) and expr.func.id in symbol_aliases:
+        mod, sym = symbol_aliases[expr.func.id]
+        return mod == "pyarrow.parquet" and sym == "ParquetFile"
+    if isinstance(expr.func, ast.Attribute):
+        resolved = _resolve_dotted_module_attr(expr.func, module_aliases, symbol_aliases)
+        return resolved == ("pyarrow.parquet", "ParquetFile")
+    return False
+
+
+def _expr_is_polars_scan_call(
+    expr: ast.expr,
+    module_aliases: Mapping[str, str],
+    symbol_aliases: Mapping[str, tuple[str, str]],
+) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    scan_names = ("scan_parquet", "scan_ipc", "scan_ndjson", "scan_csv")
+    if isinstance(expr.func, ast.Name) and expr.func.id in symbol_aliases:
+        mod, sym = symbol_aliases[expr.func.id]
+        return mod == "polars" and sym in scan_names
+    if isinstance(expr.func, ast.Attribute):
+        resolved = _resolve_dotted_module_attr(expr.func, module_aliases, symbol_aliases)
+        return resolved is not None and resolved[0] == "polars" and resolved[1] in scan_names
+    return False
+
+
+def _expr_rooted_in_vars(expr: ast.expr, names: set[str]) -> bool:
+    cur: ast.expr = expr
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        cur = cur.value
+    return isinstance(cur, ast.Name) and cur.id in names
+
+
+def _ast_is_readonly_introspection(tree: ast.Module) -> bool:
+    """Return True iff `tree` is strictly read-only introspection with at least one positive introspection call."""
+    module_aliases: dict[str, str] = {}
+    symbol_aliases: dict[str, tuple[str, str]] = {}
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return False
+        if isinstance(node, ast.Delete) and any(not isinstance(t, ast.Name) for t in node.targets):
+            return False
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod_name = alias.name
+                root_mod = mod_name.split(".", 1)[0]
+                if root_mod in _READONLY_FORBIDDEN_ROOT_MODULES or mod_name.startswith(
+                    _READONLY_FORBIDDEN_MODULE_PREFIXES
+                ):
+                    return False
+                if alias.asname:
+                    module_aliases[alias.asname] = mod_name
+                else:
+                    module_aliases[root_mod] = root_mod
+        elif isinstance(node, ast.ImportFrom):
+            mod_name = node.module or ""
+            root_mod = mod_name.split(".", 1)[0]
+            if root_mod in _READONLY_FORBIDDEN_ROOT_MODULES or mod_name.startswith(
+                _READONLY_FORBIDDEN_MODULE_PREFIXES
+            ):
+                return False
+            for alias in node.names:
+                if alias.name == "*":
+                    return False
+                local_name = alias.asname or alias.name
+                symbol_aliases[local_name] = (mod_name, alias.name)
+
+    open_handle_vars: set[str] = set()
+    parquet_file_vars: set[str] = set()
+    scan_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Attribute):
+                    return False
+                if isinstance(tgt, ast.Subscript) and _expr_rooted_in_vars(tgt, set(module_aliases)):
+                    return False
+                if isinstance(tgt, ast.Name):
+                    if _expr_is_direct_readonly_open(node.value):
+                        open_handle_vars.add(tgt.id)
+                    elif _expr_is_parquet_file_ctor(node.value, module_aliases, symbol_aliases):
+                        parquet_file_vars.add(tgt.id)
+                    elif _expr_is_polars_scan_call(node.value, module_aliases, symbol_aliases):
+                        scan_vars.add(tgt.id)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            tgt_opt = node.target
+            if isinstance(tgt_opt, ast.Attribute):
+                return False
+            if isinstance(tgt_opt, ast.Subscript) and _expr_rooted_in_vars(tgt_opt, set(module_aliases)):
+                return False
+            if isinstance(node, ast.AnnAssign) and isinstance(tgt_opt, ast.Name) and node.value is not None:
+                if _expr_is_direct_readonly_open(node.value):
+                    open_handle_vars.add(tgt_opt.id)
+                elif _expr_is_parquet_file_ctor(node.value, module_aliases, symbol_aliases):
+                    parquet_file_vars.add(tgt_opt.id)
+                elif _expr_is_polars_scan_call(node.value, module_aliases, symbol_aliases):
+                    scan_vars.add(tgt_opt.id)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    if _expr_is_direct_readonly_open(item.context_expr):
+                        open_handle_vars.add(item.optional_vars.id)
+                    elif _expr_is_parquet_file_ctor(item.context_expr, module_aliases, symbol_aliases):
+                        parquet_file_vars.add(item.optional_vars.id)
+                    elif _expr_is_polars_scan_call(item.context_expr, module_aliases, symbol_aliases):
+                        scan_vars.add(item.optional_vars.id)
+
+    has_positive = False
+    saw_polars_scan = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            fname = node.func.id
+            if fname in symbol_aliases:
+                mod, sym = symbol_aliases[fname]
+                allowed, is_pos, is_scan = _is_allowlisted_readonly_module_call(mod, sym)
+                if not allowed:
+                    return False
+                if is_pos:
+                    has_positive = True
+                if is_scan:
+                    saw_polars_scan = True
+            elif fname == "open":
+                if not _is_readonly_open_call(node):
+                    return False
+                has_positive = True
+            elif fname in _READONLY_POSITIVE_BUILTINS:
+                has_positive = True
+            elif fname in _READONLY_SAFE_BUILTINS:
+                pass
+            else:
+                return False
+        elif isinstance(node.func, ast.Attribute):
+            resolved = _resolve_dotted_module_attr(node.func, module_aliases, symbol_aliases)
+            if resolved is not None:
+                mod, attr = resolved
+                allowed, is_pos, is_scan = _is_allowlisted_readonly_module_call(mod, attr)
+                if not allowed:
+                    return False
+                if is_pos:
+                    has_positive = True
+                if is_scan:
+                    saw_polars_scan = True
+                continue
+
+            method = node.func.attr
+            if method in _READONLY_REJECTED_METHODS or method.startswith(_READONLY_REJECTED_METHOD_PREFIXES):
+                return False
+            if method == "open":
+                if not _is_readonly_open_call(node):
+                    return False
+                has_positive = True
+            elif method in ("read", "readline", "readlines"):
+                recv = node.func.value
+                is_open_recv = (
+                    (isinstance(recv, ast.Name) and recv.id in open_handle_vars)
+                    or _expr_is_direct_readonly_open(recv)
+                )
+                if not is_open_recv:
+                    return False
+                has_positive = True
+            elif method in _READONLY_POSITIVE_METHODS:
+                has_positive = True
+            elif method in ("row_group", "column"):
+                if not (
+                    _expr_rooted_in_vars(node.func.value, parquet_file_vars)
+                    or _expr_is_parquet_file_ctor(node.func.value, module_aliases, symbol_aliases)
+                ):
+                    return False
+                has_positive = True
+            elif method in _READONLY_SUPPORTING_METHODS:
+                pass
+            else:
+                return False
+        else:
+            return False
+
+    if saw_polars_scan and not has_positive:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr in ("schema", "columns", "dtypes", "names")
+                and (
+                    _expr_rooted_in_vars(node.value, scan_vars)
+                    or _expr_is_polars_scan_call(node.value, module_aliases, symbol_aliases)
+                )
+            ):
+                has_positive = True
+                break
+
+    return has_positive
+
+
+def _is_readonly_python_introspection(cmd: str, cfg: HarnessConfig | None = None) -> bool:
+    """Return True iff `cmd` is strictly inline read-only Python introspection (allowlisted AST)."""
+    if not cmd.strip():
+        return False
+    shell_src, _ = _strip_heredoc_blocks(cmd)
+    if not shell_src.strip():
+        return False
+    if _has_unquoted_file_write_redirect(shell_src):
+        return False
+    if cfg is not None and _has_non_exempt_heavy_stage(cmd, cfg):
+        return False
+
+    sources, all_readonly_compat, saw_reserve_run = _extract_inline_python_sources_and_stages(cmd)
+    if not sources or not all_readonly_compat or saw_reserve_run:
+        return False
+
+    for src in sources:
+        tree = _parse_python_source_ast(src)
+        if tree is None or not _ast_is_readonly_introspection(tree):
+            return False
+    return True
+
+
+def _extract_tmp_python_sources(cmd: str) -> list[str]:
+    """Read inline heredocs redirected to temp `.py` files or existing temp `.py` scripts executed by `cmd`."""
+    sources: list[str] = []
+    tmp_prefix = tempfile.gettempdir().replace("\\", "/").rstrip("/")
+    shell_src, heredoc_blocks = _strip_heredoc_blocks(cmd)
+
+    heredoc_idx = 0
+    for segment in _split_shell_segments(shell_src):
+        for stage in _split_pipeline_stages(segment):
+            n_delims = len(_find_unquoted_heredoc_delims(stage))
+            stage_blocks = heredoc_blocks[heredoc_idx : heredoc_idx + n_delims]
+            heredoc_idx += n_delims
+            if stage_blocks and ".py" in stage:
+                norm_st = stage.replace("\\", "/")
+                if "/tmp/" in norm_st or (bool(tmp_prefix) and tmp_prefix in norm_st):
+                    sources.extend(stage_blocks)
+
+    for ep in extract_executed_entrypoints(cmd):
+        if ep.script_entrypoint and ep.script_entrypoint.lower().endswith(".py"):
+            norm_sp = ep.script_entrypoint.replace("\\", "/")
+            if "/tmp/" in norm_sp or (bool(tmp_prefix) and norm_sp.startswith(tmp_prefix + "/")):
+                p = Path(ep.script_entrypoint).expanduser()
+                try:
+                    if p.is_file() and p.stat().st_size <= 262_144:
+                        sources.append(p.read_text(encoding="utf-8", errors="ignore"))
+                except OSError:
+                    pass
+    return sources
+
+
+def _collect_docstring_node_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            ids.add(id(node.body[0]))
+    return ids
+
+
+def _metrics_in_expr_non_call(
+    expr: ast.AST,
+    metric_re: re.Pattern[str],
+    metric_aliases: Mapping[str, set[str]],
+) -> set[str]:
+    """Find frozen metric tokens referenced directly in `expr` without descending into nested `ast.Call`."""
+    found: set[str] = set()
+    stack: list[ast.AST] = [expr]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Call):
+            continue
+        if isinstance(cur, ast.Name):
+            if cur.id in metric_aliases:
+                found.update(metric_aliases[cur.id])
+            for m in metric_re.finditer(cur.id):
+                found.add(m.group(0))
+        elif isinstance(cur, ast.Attribute):
+            for m in metric_re.finditer(cur.attr):
+                found.add(m.group(0))
+            stack.append(cur.value)
+        elif isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            for m in metric_re.finditer(cur.value):
+                found.add(m.group(0))
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
+    return found
+
+
+def _analyze_ast_outcome_sweep(
+    tree: ast.Module,
+    metrics: Sequence[str],
+) -> tuple[set[str], int]:
+    """Return `(matched_metrics, non_loop_metric_eval_calls)` for a parsed Python AST."""
+    metric_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in metrics) + r")\b")
+    metric_aliases: dict[str, set[str]] = {}
+    inspect_aliases: set[str] = set()
+    inspect_symbol_aliases: set[str] = set()
+    docstring_ids = _collect_docstring_node_ids(tree)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".", 1)[0]
+                if alias.name == "inspect":
+                    inspect_aliases.add(local)
+                hits = {m.group(0) for m in metric_re.finditer(alias.name)}
+                if hits:
+                    metric_aliases.setdefault(local, set()).update(hits)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            mod_hits = {m.group(0) for m in metric_re.finditer(mod)}
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                if mod == "inspect":
+                    inspect_symbol_aliases.add(local)
+                sym_hits = mod_hits | {m.group(0) for m in metric_re.finditer(alias.name)}
+                if sym_hits:
+                    metric_aliases.setdefault(local, set()).update(sym_hits)
+
+    def _is_reflection_or_passive_call(call_node: ast.Call) -> bool:
+        fn = call_node.func
+        if isinstance(fn, ast.Name):
+            return (
+                fn.id in _OUTCOME_SWEEP_REFLECTION_BUILTINS
+                or fn.id in inspect_symbol_aliases
+                or fn.id in ("Path", "PurePath", "open")
+            )
+        if isinstance(fn, ast.Attribute):
+            if fn.attr in _OUTCOME_SWEEP_PASSIVE_METHODS:
+                return True
+            cur: ast.expr = fn.value
+            while isinstance(cur, ast.Attribute):
+                cur = cur.value
+            if isinstance(cur, ast.Name) and cur.id in inspect_aliases:
+                return True
+        return False
+
+    def _call_callee_name(call_node: ast.Call) -> str:
+        if isinstance(call_node.func, ast.Name):
+            return call_node.func.id
+        if isinstance(call_node.func, ast.Attribute):
+            return call_node.func.attr
+        return ""
+
+    matched_in_loop: set[str] = set()
+    matched_calls: set[str] = set()
+    metric_call_count = 0
+
+    def _walk(node: ast.AST, in_loop: bool) -> None:
+        nonlocal metric_call_count
+        if id(node) in docstring_ids or isinstance(node, (ast.Import, ast.ImportFrom)):
+            return
+
+        if isinstance(
+            node,
+            (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
+        ):
+            loop_has_compute = False
+            loop_metric_refs: set[str] = set()
+            for child in ast.walk(node):
+                if isinstance(child, (ast.Import, ast.ImportFrom)) or id(child) in docstring_ids:
+                    continue
+                if isinstance(child, ast.Call) and not _is_reflection_or_passive_call(child):
+                    cname = _call_callee_name(child)
+                    if _COMPUTE_CALL_NAME_RE.search(cname) or _EVAL_CALL_RE.search(f"{cname}("):
+                        loop_has_compute = True
+                if isinstance(child, ast.Subscript):
+                    loop_metric_refs.update(_metrics_in_expr_non_call(child.slice, metric_re, metric_aliases))
+                elif isinstance(child, ast.Attribute):
+                    for m in metric_re.finditer(child.attr):
+                        loop_metric_refs.add(m.group(0))
+            if loop_has_compute and loop_metric_refs:
+                matched_in_loop.update(loop_metric_refs)
+            for child in ast.iter_child_nodes(node):
+                _walk(child, True)
+            return
+
+        if isinstance(node, ast.Call):
+            cname = _call_callee_name(node)
+            if cname in ("map", "starmap") and node.args:
+                mapped_hits = _metrics_in_expr_non_call(node.args[0], metric_re, metric_aliases)
+                if mapped_hits:
+                    matched_in_loop.update(mapped_hits)
+            elif not _is_reflection_or_passive_call(node):
+                call_hits = _metrics_in_expr_non_call(node.func, metric_re, metric_aliases)
+                for arg in node.args:
+                    call_hits.update(_metrics_in_expr_non_call(arg, metric_re, metric_aliases))
+                for kw in node.keywords:
+                    call_hits.update(_metrics_in_expr_non_call(kw.value, metric_re, metric_aliases))
+                if call_hits:
+                    if in_loop:
+                        matched_in_loop.update(call_hits)
+                    else:
+                        metric_call_count += 1
+                        matched_calls.update(call_hits)
+
+            for child in ast.iter_child_nodes(node):
+                _walk(child, in_loop)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_loop)
+
+    _walk(tree, False)
+    if matched_in_loop:
+        return matched_in_loop | matched_calls, max(metric_call_count, 3)
+    return matched_calls, metric_call_count
+
+
 def check_inline_outcome_sweep(cmd: str, cfg: HarnessConfig) -> str | None:
     """Block inline/temp Python sweeps over `cfg.frozen_eval_metrics` without `# outcome-freeze-benchmark:`."""
     metrics = [m.strip() for m in cfg.frozen_eval_metrics if m.strip()]
@@ -3970,18 +5236,62 @@ def check_inline_outcome_sweep(cmd: str, cfg: HarnessConfig) -> str | None:
     if not is_inline_or_tmp:
         return None
 
-    metric_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in metrics) + r")\b")
-    if not metric_re.search(cmd):
+    if _is_readonly_python_introspection(cmd, cfg):
         return None
 
-    has_loop = bool(_FOR_LOOP_RE.search(cmd))
-    eval_calls = len(_EVAL_CALL_RE.findall(cmd))
-    if has_loop or eval_calls >= 3:
+    sources = _extract_inline_python_sources(cmd)
+    tmp_sources = _extract_tmp_python_sources(cmd)
+    all_sources = sources + [s for s in tmp_sources if s not in sources]
+
+    matched_metrics: set[str] = set()
+    total_metric_calls = 0
+    parsed_any = False
+    unparsed_sources: list[str] = []
+
+    for src in all_sources:
+        tree = _parse_python_source_ast(src)
+        if tree is None:
+            unparsed_sources.append(src)
+            continue
+        parsed_any = True
+        src_hits, src_calls = _analyze_ast_outcome_sweep(tree, metrics)
+        if src_hits:
+            matched_metrics.update(src_hits)
+            total_metric_calls += src_calls
+
+    if parsed_any and matched_metrics and total_metric_calls >= 3:
+        ordered = [m for m in metrics if m in matched_metrics]
         return (
             f"Execution Governor [budget.inline_outcome_sweep_denied]: Inline or temporary Python "
-            f"sweep over frozen evaluation metric(s) {metrics} is denied. Fit inside registered "
-            "modules or tag a single frozen check with `# outcome-freeze-benchmark:`."
+            f"sweep over frozen evaluation metric(s) {ordered} is denied. Move evaluation into a "
+            "registered module, or tag a single frozen check with `# outcome-freeze-benchmark:` "
+            "(read-only schema/source introspection is exempt)."
         )
+
+    if unparsed_sources or not all_sources:
+        metric_re = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in metrics) + r")\b")
+        fallback_texts = unparsed_sources if unparsed_sources else [cmd]
+        for text in fallback_texts:
+            active_lines = [
+                ln
+                for ln in text.splitlines()
+                if ln.strip()
+                and not ln.lstrip().startswith(("#", "import ", "from "))
+            ]
+            active_body = "\n".join(active_lines)
+            hits = {m.group(0) for m in metric_re.finditer(active_body)}
+            if not hits:
+                continue
+            has_loop = bool(_FOR_LOOP_RE.search(active_body))
+            eval_calls = len(_EVAL_CALL_RE.findall(active_body))
+            if has_loop or eval_calls >= 3:
+                ordered = [m for m in metrics if m in hits]
+                return (
+                    f"Execution Governor [budget.inline_outcome_sweep_denied]: Inline or temporary Python "
+                    f"sweep over frozen evaluation metric(s) {ordered} is denied. Move evaluation into a "
+                    "registered module, or tag a single frozen check with `# outcome-freeze-benchmark:` "
+                    "(read-only schema/source introspection is exempt)."
+                )
     return None
 
 
@@ -4201,7 +5511,7 @@ def _has_non_exempt_heavy_stage(cmd: str, cfg: HarnessConfig) -> bool:
     return any(not ep.is_dry_run_exempt for ep in heavy_eps)
 
 
-def _is_inline_python_eval_loop(cmd: str) -> bool:
+def _is_inline_python_eval_loop(cmd: str, cfg: HarnessConfig | None = None) -> bool:
     shell_src, heredoc_lines = strip_heredoc_bodies(cmd)
     if not is_python_command(shell_src):
         return False
@@ -4211,15 +5521,26 @@ def _is_inline_python_eval_loop(cmd: str) -> bool:
         is_inline = re.search(r"(?:\s-c\b|<<)", shell_src) is not None
     if not is_inline:
         return False
+    if _is_readonly_python_introspection(cmd, cfg):
+        return False
     return bool(_EVAL_CALL_RE.search(cmd) or _FOR_LOOP_RE.search(cmd))
 
 
 def _is_builder_counted_probe(cmd: str, cfg: HarnessConfig) -> bool:
     if _is_verification_cmd(cmd):
         return False
+    if _is_readonly_python_introspection(cmd, cfg):
+        return False
     if _has_non_exempt_heavy_stage(cmd, cfg):
         return True
-    return _is_inline_python_eval_loop(cmd)
+    return _is_inline_python_eval_loop(cmd, cfg)
+
+
+def _compact_cmd_preview(cmd: str, limit: int = 80) -> str:
+    collapsed = " ".join(cmd.strip().split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 3] + "..."
 
 
 def check_solo_loop_breaker(
@@ -4233,6 +5554,8 @@ def check_solo_loop_breaker(
     if not transcript_path:
         return None
     if _is_verification_cmd(cmd):
+        return None
+    if _is_readonly_python_introspection(cmd, cfg):
         return None
     shell_src, _ = strip_heredoc_bodies(cmd)
     cmd_is_python = is_python_command(shell_src)
@@ -4305,6 +5628,8 @@ def check_solo_loop_breaker(
     board_ts: float | None = _scan_board_ts_from_lines(head_text.splitlines()) if is_truncated else None
     probes_since_board = 0
     unedited_probes = 0
+    counted_previews: list[str] = []
+    counted_all_python = cmd_is_python
 
     for line in tail_text.splitlines():
         s = line.strip()
@@ -4329,6 +5654,8 @@ def check_solo_loop_breaker(
                     board_ts = row_ts
                 probes_since_board = 0
                 unedited_probes = 0
+                counted_previews.clear()
+                counted_all_python = cmd_is_python
             continue
 
         if rtype in ("PLANNER_RESPONSE", "assistant") or role == "assistant":
@@ -4338,24 +5665,40 @@ def check_solo_loop_breaker(
                         board_ts = row_ts
                     probes_since_board = 0
                     unedited_probes = 0
+                    counted_previews.clear()
+                    counted_all_python = cmd_is_python
                 elif tc_name in _EDIT_TOOL_NAMES:
                     unedited_probes = 0
+                    counted_previews.clear()
+                    counted_all_python = cmd_is_python
                 elif tc_name in _COMMAND_TOOL_NAMES:
                     tc_cmd = _extract_cmd_str(tc_args)
+                    tc_shell, _ = strip_heredoc_bodies(tc_cmd)
+                    tc_is_python = is_python_command(tc_shell)
                     if builder_workload_mode:
                         counted = _is_builder_counted_probe(tc_cmd, cfg)
                     else:
-                        tc_shell, _ = strip_heredoc_bodies(tc_cmd)
-                        counted = is_python_command(tc_shell) and not _is_verification_cmd(tc_cmd)
+                        counted = (
+                            tc_is_python
+                            and not _is_verification_cmd(tc_cmd)
+                            and not _is_readonly_python_introspection(tc_cmd, cfg)
+                        )
                     if counted:
                         probes_since_board += 1
                         unedited_probes += 1
+                        counted_previews.append(_compact_cmd_preview(tc_cmd))
+                        if not tc_is_python:
+                            counted_all_python = False
 
     if unedited_probes >= cfg.max_worker_unedited_probes:
+        probe_kind = "Python probe calls" if counted_all_python else "probe/heavy commands"
+        recent = "; ".join(f"`{p}`" for p in counted_previews[-3:])
+        recent_suffix = f"; recent: {recent}" if recent else ""
         return (
             f"Execution Governor [solo_loop.circuit_breaker]: {unedited_probes} consecutive unedited "
-            f"Python probe calls ran without a file edit or board sync (cap: "
-            f"{cfg.max_worker_unedited_probes}). Stop probing and report findings on the board."
+            f"{probe_kind} ran without a file edit or board sync (cap: "
+            f"{cfg.max_worker_unedited_probes}{recent_suffix}). "
+            "Stop probing and report findings on the board."
         )
 
     now_epoch = now_dt.timestamp()

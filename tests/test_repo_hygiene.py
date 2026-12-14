@@ -238,7 +238,7 @@ class TestRepoHygiene(unittest.TestCase):
         pyproject_version = match.group(1)
 
         plugin_data = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject_version, "0.2.2")
+        self.assertEqual(pyproject_version, "0.2.3")
         self.assertEqual(plugin_data["version"], pyproject_version)
         self.assertEqual(execution_governor.__version__, pyproject_version)
 
@@ -250,11 +250,21 @@ class TestRepoHygiene(unittest.TestCase):
             "NON_HEAVY_PYTHON_MODULES",
             "PASSIVE_INSPECTION_BINARIES",
             "SegmentEntrypoint",
+            "check_campaign_probe_loop_breaker",
             "extract_executed_entrypoints",
+            "has_human_probe_clearance",
+            "has_turn_probe_bypass_token",
             "is_dry_run_exempt_command",
             "is_excluded_non_heavy_command",
             "last_lease_summary_path",
+            "probe_loop_state_path",
             "read_last_lease_summary",
+            "read_probe_loop_state",
+            "record_campaign_probe_run",
+            "record_post_tool_probe_run",
+            "record_post_tool_source_edit_reset",
+            "reset_probe_loop_state",
+            "resolve_effective_human_turn_input",
         ):
             self.assertIn(sym, execution_governor.__all__)
             self.assertTrue(hasattr(execution_governor, sym), sym)
