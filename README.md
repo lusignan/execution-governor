@@ -4,7 +4,7 @@
 
 # Execution Governor
 
-Parallel coding agents fail on physical host limits long before model capability saturates. Concurrent worktrees oversubscribe CPU and RAM, collide on service ports, launch long jobs on dirty source trees, flood context windows with unredirected stdout, or hang on bare REPLs. **`execution-governor` (`v0.2.3`)** is a zero-dependency Python 3.9+ standard-library control plane for **Claude Code**, **Google Antigravity**, and **Gemini CLI**. It enforces cross-repo `fcntl`/`msvcrt` CPU and RAM leases, Apple Silicon performance-core (P-core) detection, a live resident set size (RSS) and lifetime-peak-sum `SIGTERM -> SIGKILL` memory watchdog (`--guard-mode`), SHA-256 dirty-tree preflight gates, executed-entrypoint heavy-command matching with dry-run and pre-confirmation `--*fast-fail*` exemptions, AST-aware inline outcome-sweep and read-only Python introspection guards, per-worker and persistent repo-level campaign probe circuit breakers, non-voluntary trial and discard circuit breakers with plain-English and inherited human clearance, and actionable JSON tool-boundary denials at **`0.404 ms` warm median (`p50`)** and **`0` LLM tokens**.
+Parallel coding agents hit physical host limits long before model capability saturates: concurrent worktrees oversubscribe CPU and RAM, collide on service ports, launch heavy jobs on dirty source trees, flood context windows with unredirected stdout, or hang on bare REPLs. **`execution-governor` (`v0.2.3`)** is a zero-dependency Python 3.9+ stdlib control plane for **Claude Code**, **Google Antigravity**, and **Gemini CLI** that enforces cross-repo `fcntl`/`msvcrt` CPU and RAM leases, RSS memory watchdogs, SHA-256 dirty-tree preflight gates, worktree port isolation, and retry circuit breakers at **`0.404 ms` warm p50** and **`0` LLM tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/execution-governor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/execution-governor/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -21,7 +21,7 @@ Hooks run deterministically across `UserPromptSubmit` / `PreInvocation`, `PreToo
 ## Benchmarks and runtime overhead
 
 <!-- BENCHMARK_TABLE_START -->
-Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` for `execution-governor v0.2.3` (`12,360` lines of code (LOC) across `9` `.py` modules in `src/execution_governor/`, `72` unit tests, `mypy --strict`, **`0` LLM tokens**). Warm in-process `decide()` handles absent-config no-ops in `0.082 ms` median (`p50`, `0.159 ms` `p99`) and reaches **`0.404 ms` median (`p50`)** (`2.970 ms` `p95`, **`3.562 ms` `p99`**, `1,343` ops/s) across `1,800` combined iterations:
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_governor.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` for `execution-governor v0.2.3` (`12,360` LOC across `9` `.py` modules in `src/execution_governor/`, `72` unit tests, `mypy --strict`, **`0` LLM tokens**). Warm in-process `decide()` handles absent-config no-ops in `0.082 ms` median (`p50`, `0.159 ms` `p99`) and reaches **`0.404 ms` median (`p50`)** (`2.970 ms` `p95`, **`3.562 ms` `p99`**, `1,343` ops/s) across `1,800` combined iterations:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
@@ -55,7 +55,17 @@ python3 hooks/governor_hook.py --self-test
 execution-governor explain --pretty --harness claude-code --command "python3"
 ```
 
-### 3. Configure a repository
+### 3. Configure a repository (`.agents/harness.json`)
+
+```json
+{
+  "require_lease_for_heavy_commands": true,
+  "heavy_script_globs": ["scripts/train_*.py", "benchmarks/eval_*.py"],
+  "watched_source_globs": ["src/**/*.py", "configs/**/*.toml"],
+  "max_ratchet_discards": 3,
+  "isolate_worktree_ports": true
+}
+```
 
 Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agents/harness.json` in your repository root. Linked git worktrees inherit the main repository `.agents/harness.json` automatically and can layer local overrides on top. Match heavy scripts with `heavy_command_patterns` or `heavy_script_globs`, and set `"require_lease_for_heavy_commands": true` to deny unleased heavy runs (`lease.unleased_heavy_command_denied`). Put optional wall-clock compute cutoffs in `.agents/swarm_budget.json` (see [`examples/swarm-budget.example.json`](examples/swarm-budget.example.json)).
 
@@ -122,7 +132,7 @@ Copy [`examples/harness.example.json`](examples/harness.example.json) to `.agent
 | `execution-governor` (stdin JSON) | Process a Claude Code, Google Antigravity, or Gemini CLI lifecycle hook event and write wire JSON to stdout |
 | `execution-governor --self-test` | Run deterministic built-in self-check (no-op allow and REPL hang guard) |
 | `execution-governor reserve run <NAME> [--guard-mode live-rss\|lifetime-peak-sum] [opts] -- <CMD...>` | Reserve a host CPU and RAM lease, spawn a child process group, run the RSS watchdog (`live-rss` default or `lifetime-peak-sum`), and write `.agents/state/last_lease_summary.json` (exit `3` on watchdog kill, `4` on timeout) |
-| `execution-governor reserve adopt <NAME> [--guard-mode live-rss\|lifetime-peak-sum] [opts] <PGID...>` | Adopt running process groups by process group ID (PGID) into the host lease store, RSS watchdog, and `last_lease_summary.json` qualification tracker |
+| `execution-governor reserve adopt <NAME> [--guard-mode live-rss\|lifetime-peak-sum] [opts] <PGID...>` | Adopt running process groups by PGID into the host lease store, RSS watchdog, and `last_lease_summary.json` qualification tracker |
 | `execution-governor reserve status [--json]` | Inspect active host-singleton leases and remaining CPU and RAM headroom |
 | `execution-governor stamp-preflight [--root DIR] -- <CMD...>` | Run preflight verification and atomically write `.agents/state/preflight_receipt.json` |
 | `execution-governor clock status [--root DIR] [--json]` | Inspect immutable `roadmap_clock.json` and the cumulative slip banner |
@@ -182,7 +192,7 @@ flowchart LR
 
 - **Containerized CI/CD and worktree isolation:** Pure Python 3.9+ stdlib (`dependencies = []`, `mypy --strict` across `9` modules) runs identically on local macOS, Linux, and Windows hosts as well as GitHub Actions, Azure DevOps, and Docker CI/CD runners. When `isolate_worktree_ports` is enabled, linked git worktrees receive deterministic `COMPOSE_PROJECT_NAME` and `GOVERNOR_WORKTREE_PORT_OFFSET` assignments to avoid container and port collisions.
 - **JSONL session inspection and structured outputs:** Parses Claude Code and Google Antigravity JSONL transcripts (`transcript.jsonl` / `transcript_full.jsonl`) to distinguish root prompts from worker probe loops and audit slipped `Stop` updates. Exposes `--json` output on `reserve status`, `clock status`, and `explain`.
-- **Model Context Protocol (MCP) coexistence:** Enforces shell, preflight, and artifact boundaries alongside MCP tool servers either standalone via `hooks/governor_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
+- **MCP coexistence:** Enforces shell, preflight, and artifact boundaries alongside MCP tool servers either standalone via `hooks/governor_hook.py` or in-process inside [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
 
 ### Verification and development
 
