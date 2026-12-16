@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="execution-governor" src="assets/opengraph.svg" width="100%">
+  <img alt="execution-governor" src="assets/opengraph.svg" width="70%">
 </p>
 
 # Execution Governor
