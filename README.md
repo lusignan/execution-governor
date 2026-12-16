@@ -1,5 +1,5 @@
-<p align="left">
-  <a href="#readme"><img alt="execution-governor" src="assets/logo.svg" height="72"></a>
+<p align="center">
+  <img alt="execution-governor" src="assets/opengraph.svg" width="100%">
 </p>
 
 # Execution Governor
@@ -174,8 +174,6 @@ execution-governor explain --pretty --harness claude-code --command "python3"
 - **Polling-interval RSS granularity:** User-space RSS sampling enforces memory ceilings at discrete polling intervals (`SIGTERM -> SIGKILL`), so an instantaneous multi-gigabyte C-extension `malloc` spike shorter than one poll tick can still hit the OS allocator before user-space termination fires.
 - **POSIX vs. Windows lock semantics:** POSIX `fcntl.flock` associates locks with open file descriptions released automatically on process death (provided child processes do not inherit open lock FDs), whereas Windows `msvcrt` byte-range locks follow distinct handle-inheritance semantics tested via platform-conditional branches.
 
-## Architecture docs and provenance
+## Architecture
 
 See [`docs/`](docs/) and [`examples/`](examples/) for multi-repo swarm budget configurations, lease state recovery, and exit-code tables.
-
-Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
