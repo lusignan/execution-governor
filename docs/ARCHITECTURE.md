@@ -4,7 +4,7 @@
 
 ## Module topology
 
-The package spans `12,360` lines of code (LOC) across `9` `.py` modules in `src/execution_governor/` (verified by `72` unit tests and `mypy --strict`):
+The package spans `12,360` LOC across `9` `.py` modules in `src/execution_governor/` (verified by `72` unit tests and `mypy --strict`):
 
 ```text
 src/execution_governor/
@@ -57,7 +57,7 @@ Repositories and linked git worktrees running on the same workstation share one 
    4. `<tempdir>/execution_governor_<uid>`
 2. **Locking discipline (zero sleep under lock):**
    - `host_leases.lock` uses `fcntl.flock(..., LOCK_EX)` on POSIX and `msvcrt.locking(..., LK_LOCK, 1)` on Windows.
-   - The lock stays held strictly for atomic read -> dead-PID reap -> budget check -> temp-file + `os.replace` write (`< 1 ms`) and releases **before** any retry sleep.
+   - The lock stays held strictly for atomic read -> dead-PID reap -> budget check -> temp-file then `os.replace` write (`< 1 ms`) and releases **before** any retry sleep.
 3. **Admission invariants:**
    - Start gate: `reads` consecutive live free-RAM readings `>= min_free_ram_gb` (skipped with `reads=0` for `reserve adopt`).
    - Core budget: `sum(active.cores) + req_cores <= effective_host_max_cores(cfg)` (on macOS `darwin` with `prefer_performance_cores=true`, queries `sysctl -n hw.perflevel0.logicalcpu`).
@@ -72,8 +72,8 @@ Repositories and linked git worktrees running on the same workstation share one 
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Unlocked
-    Unlocked --> Active: "First spec/charter write or heavy PostToolUse\n(locks original_eta_utc once)"
+    [*] --> Unarmed
+    Unarmed --> Active: "First spec/charter write or heavy PostToolUse\n(locks original_eta_utc once)"
     Active --> Active: "Subsequent edits/runs preserve original_eta_utc"
     Active --> Slipped: "now > original_eta_utc"
     Slipped --> StopBlocked: "Reply claims on-track/on-schedule or ETA\nwithout both 'original' and 'slip'"
