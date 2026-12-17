@@ -2,8 +2,6 @@
   <img alt="execution-governor" src="assets/opengraph.svg" width="70%">
 </p>
 
-# Execution Governor
-
 Zero-dependency Python 3.9+ stdlib host-resource lease broker and preflight guard (`v0.2.3`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that enforces cross-repo `fcntl`/`msvcrt` CPU and RAM leases, RSS `SIGTERM -> SIGKILL` memory watchdogs, SHA-256 dirty-tree preflight gates, worktree port isolation, and retry circuit breakers.
 
 ## Why this exists
@@ -39,15 +37,15 @@ Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_gov
 
 ```mermaid
 flowchart LR
-    CC["Claude Code\nUserPromptSubmit / PreToolUse\nPostToolUse / Stop"] --> AD["Cross-Harness Adapter\nadapters.py"]
-    AGY["Google Antigravity\nPreInvocation / PreToolUse\nPostToolUse / Stop"] --> AD
-    AD --> SH["Shell Hang Firewall\nshell_safety.py"]
-    AD --> CFG["Config Discovery\nconfig.py\n(.agents/harness.json and worktree inheritance)"]
-    CFG --> EP["Executed-Entrypoint Parser\nshell_safety.py"]
-    EP --> PF["Preflight Digest Gate\npreflight.py\n(SHA-256 watched globs)"]
-    EP --> SC["Dual-ETA Clock and Loop Limits\nschedule.py\n(roadmap_clock, ratchet_state, probe_loop_state)"]
-    CFG --> BR["Host-Singleton Lease Broker\nbroker.py\n(host_leases.json, RSS watchdog)"]
-    EP --> AR["Artifact and Stdout Guards\nshell_safety.py\n(protected dirs, log redirect, port isolation)"]
+    CC["Claude Code<br/>UserPromptSubmit / PreToolUse<br/>PostToolUse / Stop"] --> AD["Cross-Harness Adapter<br/>adapters.py"]
+    AGY["Google Antigravity<br/>PreInvocation / PreToolUse<br/>PostToolUse / Stop"] --> AD
+    AD --> SH["Shell Hang Firewall<br/>shell_safety.py"]
+    AD --> CFG["Config Discovery<br/>config.py<br/>(.agents/harness.json and worktree inheritance)"]
+    CFG --> EP["Executed-Entrypoint Parser<br/>shell_safety.py"]
+    EP --> PF["Preflight Digest Gate<br/>preflight.py<br/>(SHA-256 watched globs)"]
+    EP --> SC["Dual-ETA Clock and Loop Limits<br/>schedule.py<br/>(roadmap_clock, ratchet_state, probe_loop_state)"]
+    CFG --> BR["Host-Singleton Lease Broker<br/>broker.py<br/>(host_leases.json, RSS watchdog)"]
+    EP --> AR["Artifact and Stdout Guards<br/>shell_safety.py<br/>(protected dirs, log redirect, port isolation)"]
 ```
 
 Every command below was checked against `execution-governor --help`. Rule IDs appear in the `reason` field of each decision.
@@ -177,3 +175,5 @@ execution-governor explain --pretty --harness claude-code --command "python3"
 ## Architecture
 
 See [`docs/`](docs/) and [`examples/`](examples/) for multi-repo swarm budget configurations, lease state recovery, and exit-code tables.
+
+Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
