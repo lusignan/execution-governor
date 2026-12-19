@@ -2823,7 +2823,7 @@ _SIBLING_MODULES = (
 )
 
 
-def _absent_siblings() -> mock._patch_dict:  # type: ignore[name-defined]
+def _absent_siblings() -> mock._patch_dict:
     """Simulate `epistemic-hooks` and `eutectic` not being installed (None entries raise ImportError)."""
     return mock.patch.dict(sys.modules, {name: None for name in _SIBLING_MODULES})
 
@@ -2982,7 +2982,7 @@ class TestRatchetOutcomeBridge(unittest.TestCase):
                 "eutectic": types.ModuleType("eutectic"),
                 "eutectic.store": boom_store,
             }
-            with mock.patch.dict(sys.modules, mods):  # type: ignore[arg-type]
+            with mock.patch.dict(sys.modules, mods):
                 rc, out = _run_record_ratchet(repo, "--status", "discard", "--note", "n", "--metric", "0.2")
             self.assertEqual(rc, 0)
             self.assertEqual(
@@ -3005,7 +3005,7 @@ class TestRatchetOutcomeBridge(unittest.TestCase):
                 "eutectic": types.ModuleType("eutectic"),
                 "eutectic.store": stub_store,
             }
-            with mock.patch.dict(sys.modules, mods):  # type: ignore[arg-type]
+            with mock.patch.dict(sys.modules, mods):
                 _, no_note = _run_record_ratchet(repo, "--status", "keep")
                 self.assertFalse(no_note["bridge_summary"]["curriculum_recorded"])  # type: ignore[index]
                 self.assertEqual(_StubCurriculumStore.instances, [])
@@ -3066,7 +3066,7 @@ class TestRatchetOutcomeBridge(unittest.TestCase):
                 "eutectic": None,
                 "eutectic.store": None,
             }
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, mods):  # type: ignore[arg-type]
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, mods):
                 repo = self._repo(tmp)
                 summary = apply_ratchet_outcome_bridge(repo, status, metric, note, "2026-12-19T00:00:00Z")
                 self.assertEqual(summary["null_memory_recorded"], expect, (status, metric, note))
