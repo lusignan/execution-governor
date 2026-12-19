@@ -11,9 +11,11 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 from tests.helpers import (
@@ -27,7 +29,7 @@ from tests.helpers import (
 # isort: split
 from execution_governor.adapters import decide, explain_decision
 from execution_governor.broker import MIB, reserve_run
-from execution_governor.cli import main
+from execution_governor.cli import apply_ratchet_outcome_bridge, main
 from execution_governor.config import discover_harness_config
 from execution_governor.preflight import compute_tree_digest
 from execution_governor.schedule import (
@@ -54,6 +56,26 @@ from execution_governor.shell_safety import (
     has_human_ratchet_clearance,
     is_fast_fail_exempt_command,
 )
+
+_HERMETIC_STATE_DIR = tempfile.TemporaryDirectory()
+_HERMETIC_ENV_KEYS = ("EUTECTIC_CURRICULUM_DIR", "EPISTEMIC_LOOP_DIR")
+_SAVED_ENV: dict[str, str | None] = {}
+
+
+def setUpModule() -> None:
+    """Keep optional sibling-store bridges from touching real `~/.local/share` state during CLI tests."""
+    for key in _HERMETIC_ENV_KEYS:
+        _SAVED_ENV[key] = os.environ.get(key)
+        os.environ[key] = str(Path(_HERMETIC_STATE_DIR.name) / key.lower())
+
+
+def tearDownModule() -> None:
+    for key, old in _SAVED_ENV.items():
+        if old is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = old
+    _HERMETIC_STATE_DIR.cleanup()
 
 
 class TestScheduleAndCanaryClock(unittest.TestCase):
@@ -2789,6 +2811,330 @@ class TestScheduleAndCanaryClock(unittest.TestCase):
             self.assertEqual(st_r5["last_reset_reason"], "cli_reset")
             d_r5 = explain_decision(agy_cmd_payload("python3 train_stage.py --p 3", repo), now=t0)
             self.assertNotEqual(d_r5.rule_id, "solo_loop.campaign_circuit_breaker")
+
+
+_SIBLING_MODULES = (
+    "epistemic_hooks",
+    "epistemic_hooks.config",
+    "epistemic_hooks.scientific_loop",
+    "epistemic_hooks._state_store",
+    "eutectic",
+    "eutectic.store",
+)
+
+
+def _absent_siblings() -> mock._patch_dict:  # type: ignore[name-defined]
+    """Simulate `epistemic-hooks` and `eutectic` not being installed (None entries raise ImportError)."""
+    return mock.patch.dict(sys.modules, {name: None for name in _SIBLING_MODULES})
+
+
+def _write_trial_rows(repo: Path, rows: list[object]) -> Path:
+    ledger = repo / ".agents" / "state" / "epistemic_trials.jsonl"
+    ledger.write_bytes(
+        b"".join(
+            (r if isinstance(r, str) else json.dumps(r, separators=(",", ":"))).encode("utf-8") + b"\n"
+            for r in rows
+        )
+    )
+    return ledger
+
+
+def _read_rows(ledger: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _run_record_ratchet(repo: Path, *extra: str) -> tuple[int, dict[str, object]]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(["record-ratchet", *extra, "--cwd", str(repo)])
+    return rc, json.loads(buf.getvalue()) if buf.getvalue().strip() else {}
+
+
+class _StubCurriculumStore:
+    instances: ClassVar[list[_StubCurriculumStore]] = []
+
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
+        self.sealed: list[tuple[str, int, list[dict[str, object]]]] = []
+        self.ingested: list[tuple[str, str, list[dict[str, object]], str]] = []
+        _StubCurriculumStore.instances.append(self)
+
+    def read_snapshot(self) -> dict[str, object]:
+        return {}
+
+    def seal_wave(self, scope_id: str, wave_index: int, proposals: list[dict[str, object]]) -> str:
+        self.sealed.append((scope_id, wave_index, proposals))
+        return "seal-1"
+
+    def ingest_verified_wave(
+        self, scope_id: str, seal: str, verdicts: list[dict[str, object]], verifier_id: str
+    ) -> dict[str, object]:
+        self.ingested.append((scope_id, seal, verdicts, verifier_id))
+        return {}
+
+
+class TestRatchetOutcomeBridge(unittest.TestCase):
+    def _repo(self, tmp: str) -> Path:
+        return make_governed_repo(Path(tmp) / "repo", {"max_ratchet_discards": 5})
+
+    def test_label_latest_unlabeled_row_on_keep_and_discard_preserves_ledger_invariants(self) -> None:
+        for status in ("keep", "discard"):
+            with tempfile.TemporaryDirectory() as tmp, _absent_siblings():
+                repo = self._repo(tmp)
+                first = {"trial_index": 1, "cmd_sha256": "a", "status": "keep", "brief_hashes": {"b.md": {"sha256": "1"}}}
+                second = {
+                    "trial_index": 2,
+                    "timestamp_utc": "2026-12-19T00:00:00Z",
+                    "z_stat": 2.5,
+                    "brief_hashes_unchanged": True,
+                    "status": "",
+                }
+                ledger = _write_trial_rows(repo, [first, "not-json", second])
+                before = ledger.read_bytes().splitlines()
+                rc, out = _run_record_ratchet(repo, "--status", status, "--note", "why", "--metric", "0.5")
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    out["bridge_summary"],
+                    {"trial_labeled": True, "null_memory_recorded": False, "curriculum_recorded": False},
+                )
+                after = ledger.read_bytes().splitlines()
+                self.assertEqual(after[:2], before[:2])
+                row = json.loads(after[2])
+                self.assertEqual(row["status"], status)
+                self.assertEqual(row["note"], "why")
+                self.assertEqual(row["trial_index"], 2)
+                self.assertEqual(row["z_stat"], 2.5)
+                self.assertTrue(row["brief_hashes_unchanged"])
+                self.assertEqual(len(after), 3)
+                # Second record is a no-op because the latest row is already labeled.
+                rc2, out2 = _run_record_ratchet(repo, "--status", status, "--note", "again")
+                self.assertEqual(rc2, 0)
+                self.assertFalse(out2["bridge_summary"]["trial_labeled"])  # type: ignore[index]
+                self.assertEqual(ledger.read_bytes().splitlines(), after)
+
+    def test_missing_status_key_and_none_status_are_labeled_without_note_key_when_note_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _absent_siblings():
+            repo = self._repo(tmp)
+            ledger = _write_trial_rows(repo, [{"trial_index": 1}, {"trial_index": 2, "status": None}])
+            rc, out = _run_record_ratchet(repo, "--status", "discard")
+            self.assertEqual(rc, 0)
+            self.assertTrue(out["bridge_summary"]["trial_labeled"])  # type: ignore[index]
+            rows = _read_rows(ledger)
+            self.assertEqual(rows[1], {"trial_index": 2, "status": "discard"})
+            self.assertNotIn("status", rows[0])
+
+    def test_infra_and_reset_never_touch_ledger_or_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            ledger = _write_trial_rows(repo, [{"trial_index": 1}])
+            snapshot = ledger.read_bytes()
+            _StubCurriculumStore.instances.clear()
+            stub_store = types.ModuleType("eutectic.store")
+            stub_store.CurriculumStore = _StubCurriculumStore  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, {"eutectic": types.ModuleType("eutectic"), "eutectic.store": stub_store}):
+                rc_infra, out_infra = _run_record_ratchet(repo, "--status", "infra", "--note", "typo in flag")
+                rc_reset, out_reset = _run_record_ratchet(repo, "--status", "reset", "--note", "reviewed")
+            self.assertEqual((rc_infra, rc_reset), (0, 0))
+            blank = {"trial_labeled": False, "null_memory_recorded": False, "curriculum_recorded": False}
+            self.assertEqual(out_infra["bridge_summary"], blank)
+            self.assertEqual(out_reset["bridge_summary"], blank)
+            self.assertEqual(ledger.read_bytes(), snapshot)
+            self.assertEqual(_StubCurriculumStore.instances, [])
+
+    def test_fail_open_when_siblings_and_ledger_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _absent_siblings():
+            repo = self._repo(tmp)
+            rc, out = _run_record_ratchet(repo, "--status", "keep", "--note", "n", "--metric", "0.1")
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                out["bridge_summary"],
+                {"trial_labeled": False, "null_memory_recorded": False, "curriculum_recorded": False},
+            )
+            self.assertEqual(out["total_keeps"], 1)
+            self.assertFalse((repo / ".agents" / "state" / "epistemic_trials.jsonl").exists())
+            persisted = read_ratchet_state(repo)
+            assert persisted is not None
+            self.assertEqual(persisted["last_status"], "keep")
+
+    def test_fail_open_when_siblings_raise_or_ledger_is_unwritable_garbage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            (repo / ".agents" / "state" / "epistemic_trials.jsonl").write_bytes(b"\xff\xfe not json\n{\n")
+            boom_store = types.ModuleType("eutectic.store")
+
+            def _boom(workspace: Path) -> None:
+                raise RuntimeError("store exploded")
+
+            boom_store.CurriculumStore = _boom  # type: ignore[attr-defined]
+            loop_mod = types.ModuleType("epistemic_hooks.scientific_loop")
+            state_mod = types.ModuleType("epistemic_hooks._state_store")
+
+            def _bad_read(*args: object, **kwargs: object) -> dict[str, object]:
+                raise OSError("corrupt store")
+
+            state_mod.read_state = _bad_read  # type: ignore[attr-defined]
+            loop_mod.finish_trial = _bad_read  # type: ignore[attr-defined]
+            mods = {
+                "epistemic_hooks": types.ModuleType("epistemic_hooks"),
+                "epistemic_hooks.config": None,
+                "epistemic_hooks.scientific_loop": loop_mod,
+                "epistemic_hooks._state_store": state_mod,
+                "eutectic": types.ModuleType("eutectic"),
+                "eutectic.store": boom_store,
+            }
+            with mock.patch.dict(sys.modules, mods):  # type: ignore[arg-type]
+                rc, out = _run_record_ratchet(repo, "--status", "discard", "--note", "n", "--metric", "0.2")
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                out["bridge_summary"],
+                {"trial_labeled": False, "null_memory_recorded": False, "curriculum_recorded": False},
+            )
+            self.assertEqual(out["total_discards"], 1)
+
+    def test_curriculum_bridge_requires_note_and_records_keep_and_discard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(tmp)
+            _StubCurriculumStore.instances.clear()
+            stub_store = types.ModuleType("eutectic.store")
+            stub_store.CurriculumStore = _StubCurriculumStore  # type: ignore[attr-defined]
+            mods = {
+                "epistemic_hooks": None,
+                "epistemic_hooks.config": None,
+                "epistemic_hooks.scientific_loop": None,
+                "epistemic_hooks._state_store": None,
+                "eutectic": types.ModuleType("eutectic"),
+                "eutectic.store": stub_store,
+            }
+            with mock.patch.dict(sys.modules, mods):  # type: ignore[arg-type]
+                _, no_note = _run_record_ratchet(repo, "--status", "keep")
+                self.assertFalse(no_note["bridge_summary"]["curriculum_recorded"])  # type: ignore[index]
+                self.assertEqual(_StubCurriculumStore.instances, [])
+                _, kept = _run_record_ratchet(repo, "--status", "keep", "--reason", "improved", "--metric", "0.3")
+                _, dropped = _run_record_ratchet(repo, "--status", "discard", "--note", "no gain")
+            self.assertTrue(kept["bridge_summary"]["curriculum_recorded"])  # type: ignore[index]
+            self.assertTrue(dropped["bridge_summary"]["curriculum_recorded"])  # type: ignore[index]
+            self.assertEqual(kept["last_note"], "improved")
+            self.assertEqual(len(_StubCurriculumStore.instances), 2)
+            keep_store, discard_store = _StubCurriculumStore.instances
+            self.assertEqual(keep_store.workspace, repo.resolve())
+            scope, wave_idx, proposals = keep_store.sealed[0]
+            self.assertEqual((scope, wave_idx), ("execution-governor:ratchet", 0))
+            self.assertEqual(proposals[0]["status"], "keep")
+            self.assertEqual(proposals[0]["metric"], 0.3)
+            self.assertEqual(proposals[0]["note"], "improved")
+            self.assertEqual(keep_store.ingested[0][2], [{"accepted": True}])
+            self.assertEqual(keep_store.ingested[0][3], "execution-governor:record-ratchet")
+            self.assertEqual(discard_store.ingested[0][2], [{"accepted": False}])
+
+    def test_null_memory_bridge_records_falsified_discard_on_single_active_case(self) -> None:
+        active_case = {
+            "trial": None,
+            "spec": {"mechanism": "m"},
+            "fit_gate": {"consumed": True},
+            "baseline_loss": 1.0,
+            "hurdle": 0.1,
+            "lower_is_better": True,
+            "split": "val",
+            "metric": "mse",
+        }
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        def _finish(root: Path, case_id: str, **kwargs: object) -> dict[str, object]:
+            calls.append((case_id, kwargs))
+            return {}
+
+        for cases, metric, status, note, expect in (
+            ({"c1": active_case}, 0.95, "discard", "no lift", True),
+            ({"c1": active_case}, 0.95, "discard", "", False),
+            ({"c1": active_case}, 0.95, "keep", "kept", False),
+            ({"c1": active_case}, None, "discard", "no loss given", False),
+            ({"c1": active_case}, 0.5, "discard", "contradicts hurdle", False),
+            ({"c1": active_case, "c2": active_case}, 0.95, "discard", "ambiguous", False),
+            ({"c1": {**active_case, "trial": {"done": True}}}, 0.95, "discard", "finished", False),
+            ({}, 0.95, "discard", "no cases", False),
+        ):
+            calls.clear()
+            loop_mod = types.ModuleType("epistemic_hooks.scientific_loop")
+            loop_mod.finish_trial = _finish  # type: ignore[attr-defined]
+            state_mod = types.ModuleType("epistemic_hooks._state_store")
+            state_mod.read_state = lambda *a, _cases=cases, **k: {"cases": _cases}  # type: ignore[attr-defined]
+            mods = {
+                "epistemic_hooks": types.ModuleType("epistemic_hooks"),
+                "epistemic_hooks.config": None,
+                "epistemic_hooks.scientific_loop": loop_mod,
+                "epistemic_hooks._state_store": state_mod,
+                "eutectic": None,
+                "eutectic.store": None,
+            }
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, mods):  # type: ignore[arg-type]
+                repo = self._repo(tmp)
+                summary = apply_ratchet_outcome_bridge(repo, status, metric, note, "2026-12-19T00:00:00Z")
+                self.assertEqual(summary["null_memory_recorded"], expect, (status, metric, note))
+                self.assertEqual(len(calls), 1 if expect else 0)
+                if expect:
+                    case_id, kwargs = calls[0]
+                    self.assertEqual(case_id, "c1")
+                    self.assertEqual(kwargs["loss"], 0.95)
+                    self.assertEqual(kwargs["split"], "val")
+                    self.assertEqual(kwargs["metric"], "mse")
+                    self.assertEqual(kwargs["notes"], "no lift")
+
+    def test_reason_alias_and_json_flag_and_bridge_summary_always_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _absent_siblings():
+            repo = self._repo(tmp)
+            rc, out = _run_record_ratchet(repo, "--status", "discard", "--reason", "alias note", "--json")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["last_note"], "alias note")
+            self.assertEqual(
+                set(out["bridge_summary"]),  # type: ignore[call-overload]
+                {"trial_labeled", "null_memory_recorded", "curriculum_recorded"},
+            )
+            persisted = read_ratchet_state(repo)
+            assert persisted is not None
+            self.assertNotIn("bridge_summary", persisted)
+
+    def test_real_sibling_packages_stay_compatible_when_installed(self) -> None:
+        try:
+            prereg = __import__("epistemic_hooks.prereg", fromlist=["x"])
+            store_mod = __import__("eutectic.store", fromlist=["x"])
+        except ImportError:
+            self.skipTest("epistemic-hooks and eutectic are not installed")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"EUTECTIC_CURRICULUM_DIR": str(Path(tmp) / "curriculum")}
+        ):
+            repo = self._repo(tmp)
+            ledger = repo / ".agents" / "state" / "epistemic_trials.jsonl"
+            prereg.append_trial_record(ledger, cmd="python3 train_stage.py", workspace_root=repo)
+            prereg.append_trial_record(ledger, cmd="python3 train_stage.py --b", workspace_root=repo)
+            k_before = prereg.read_trial_count(ledger)
+            rc, out = _run_record_ratchet(repo, "--status", "discard", "--note", "no lift", "--metric", "0.5")
+            self.assertEqual(rc, 0)
+            summary = out["bridge_summary"]
+            self.assertTrue(summary["trial_labeled"])  # type: ignore[index]
+            self.assertTrue(summary["curriculum_recorded"])  # type: ignore[index]
+            self.assertEqual(prereg.read_trial_count(ledger), k_before)
+            rows = prereg.read_trial_records(ledger)
+            self.assertEqual([r["trial_index"] for r in rows], [1, 2])
+            self.assertNotIn("status", rows[0])
+            self.assertEqual((rows[1]["status"], rows[1]["note"]), ("discard", "no lift"))
+            self.assertEqual(prereg.audit_trial_ledger(ledger)["row_count"], 2)
+            prereg.compact_trial_ledger(ledger)
+            self.assertEqual(prereg.read_trial_records(ledger)[1]["status"], "discard")
+            snap = store_mod.CurriculumStore(repo).read_snapshot()
+            journal = snap["waves"]["execution-governor:ratchet"]["journal"]
+            self.assertEqual(len(journal), 1)
+            self.assertEqual(journal[0]["rejected_count"], 1)
+            lessons = store_mod.load_lessons(repo)
+            self.assertEqual([(x["status"], x["note"]) for x in lessons], [("discard", "no lift")])
+            brief = store_mod.build_session_memory_brief(repo)
+            self.assertIn("Dead-ends:", brief)
+            self.assertIn("no lift", brief)
+            rc, _ = _run_record_ratchet(repo, "--status", "keep", "--note", "lift confirmed", "--metric", "0.9")
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                {x["status"] for x in store_mod.load_lessons(repo)}, {"keep", "discard"}
+            )
+            self.assertIn("lift confirmed", store_mod.build_session_memory_brief(repo))
 
 
 if __name__ == "__main__":

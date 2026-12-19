@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
 import json
+import math
+import os
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -43,7 +48,7 @@ commands:
   stamp-preflight [--root DIR] -- <CMD...>   Run preflight command and write SHA-256 digest receipt
   clock status [--root DIR] [--json]         Inspect immutable Dual-ETA roadmap clock state
   clock reset --original-eta <ISO> [opts]    Explicitly reset roadmap_clock.json original target
-  record-ratchet --status <S> [opts]         Record keep/discard/reset outcome for ratchet stall breaker
+  record-ratchet --status <S> [opts]         Record keep/discard/reset outcome (--note/--reason; bridges to sibling stores)
   reset-probe-loop [--root DIR]              Reset repo-level cross-worker campaign probe loop state
   digest [--root DIR] [--glob PATTERN...]    Compute deterministic SHA-256 source-tree digest
   explain [options]                          Inspect decision, rule ID, wire response, and warnings
@@ -256,11 +261,190 @@ def _cmd_clock(argv: list[str]) -> int:
     return 2
 
 
+_BRIDGE_OUTCOME_STATUSES: tuple[str, ...] = ("keep", "discard")
+_CURRICULUM_SCOPE_ID: str = "execution-governor:ratchet"
+_CURRICULUM_VERIFIER_ID: str = "execution-governor:record-ratchet"
+_DEFAULT_TRIAL_LEDGER: str = ".agents/state/epistemic_trials.jsonl"
+
+try:  # POSIX advisory locking shared with `epistemic-hooks` trial ledger writers.
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _fcntl = None  # type: ignore[assignment]
+
+
+def _resolve_trial_ledger_path(root: Path) -> Path:
+    """Resolve the `epistemic-hooks` trial ledger path, honoring its config when installed."""
+    rel = _DEFAULT_TRIAL_LEDGER
+    shared_root: Path | None = None
+    try:
+        cfg_mod = importlib.import_module("epistemic_hooks.config")
+        conf = cfg_mod.load_config(cwd=str(root))
+        raw = str(conf.trial_ledger_path).strip()
+        if raw:
+            rel = raw
+        shared_root = cfg_mod.resolve_shared_state_root(str(root))
+    except Exception:
+        shared_root = None
+    cand = Path(rel)
+    if cand.is_absolute():
+        return cand
+    return (shared_root if shared_root is not None else root) / cand
+
+
+def _label_latest_unlabeled_trial(ledger: Path, status: str, note: str) -> bool:
+    """Atomically label the newest unlabeled ledger row; no-op when absent or already labeled."""
+    if not ledger.is_file():
+        return False
+    lock_path = ledger.parent / f".{ledger.name}.lock"
+    with lock_path.open("a+b") as lock_fh:
+        if _fcntl is not None:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            lines = ledger.read_bytes().splitlines(keepends=True)
+            target_idx = -1
+            target_row: dict[str, Any] = {}
+            for idx in range(len(lines) - 1, -1, -1):
+                stripped = lines[idx].strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    target_idx, target_row = idx, obj
+                    break
+            if target_idx < 0:
+                return False
+            current = target_row.get("status")
+            if current is not None and not (isinstance(current, str) and not current.strip()):
+                return False
+            target_row["status"] = status
+            if note:
+                target_row["note"] = note
+            ending = b"\n" if lines[target_idx].endswith(b"\n") else b""
+            lines[target_idx] = json.dumps(target_row, separators=(",", ":")).encode("utf-8") + ending
+            mode = ledger.stat().st_mode & 0o777
+            fd, tmp_name = tempfile.mkstemp(dir=str(ledger.parent), prefix=".epistemic_trials_label_")
+            try:
+                with os.fdopen(fd, "wb") as tmp_fh:
+                    tmp_fh.write(b"".join(lines))
+                    tmp_fh.flush()
+                    os.fsync(tmp_fh.fileno())
+                os.chmod(tmp_name, mode)
+                os.replace(tmp_name, ledger)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+            return True
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
+def _record_null_memory(root: Path, status: str, metric: float | None, note: str) -> bool:
+    """Record a falsified `discard` into the `epistemic-hooks` loop `null_memory` via its public API.
+
+    Only fires when exactly one fit-consumed, unfinished case is open and the observed
+    loss (`--metric`) does not clear that case's hurdle, so the loop's own outcome
+    classification agrees with the recorded ratchet status.
+    """
+    if status != "discard" or not note or metric is None or not math.isfinite(metric):
+        return False
+    loop_mod = importlib.import_module("epistemic_hooks.scientific_loop")
+    store_mod = importlib.import_module("epistemic_hooks._state_store")
+    snap = store_mod.read_state(
+        root, env_var="EPISTEMIC_LOOP_DIR", subdir="loop", filename="loop_store.json"
+    )
+    cases = snap.get("cases") if isinstance(snap, dict) else None
+    if not isinstance(cases, dict):
+        return False
+    active: list[tuple[str, dict[str, Any]]] = []
+    for case_id, case in cases.items():
+        gate = case.get("fit_gate") if isinstance(case, dict) else None
+        if (
+            isinstance(case, dict)
+            and case.get("trial") is None
+            and isinstance(case.get("spec"), dict)
+            and isinstance(gate, dict)
+            and gate.get("consumed") is True
+        ):
+            active.append((str(case_id), case))
+    if len(active) != 1:
+        return False
+    case_id, case = active[0]
+    baseline = float(case["baseline_loss"])
+    hurdle = float(case["hurdle"])
+    improvement = (baseline - metric) if case.get("lower_is_better", True) else (metric - baseline)
+    if improvement >= hurdle if hurdle > 0.0 else improvement > 0.0:
+        return False
+    loop_mod.finish_trial(
+        root, case_id, split=str(case["split"]), metric=str(case["metric"]), loss=metric, notes=note
+    )
+    return True
+
+
+def _record_curriculum_outcome(root: Path, status: str, metric: float | None, note: str, ts_str: str) -> bool:
+    """Journal a verified ratchet outcome as a sealed/ingested wave in `eutectic`'s CurriculumStore."""
+    if status not in _BRIDGE_OUTCOME_STATUSES or not note:
+        return False
+    store_mod = importlib.import_module("eutectic.store")
+    store = store_mod.CurriculumStore(root)
+    snap = store.read_snapshot()
+    waves = snap.get("waves")
+    scope = waves.get(_CURRICULUM_SCOPE_ID) if isinstance(waves, dict) else None
+    journal = scope.get("journal") if isinstance(scope, dict) else None
+    wave_index = len(journal) if isinstance(journal, list) else 0
+    proposal: dict[str, Any] = {
+        "kind": "ratchet_outcome",
+        "status": status,
+        "metric": metric if metric is not None and math.isfinite(metric) else None,
+        "note": note,
+        "recorded_at_utc": ts_str,
+    }
+    seal = store.seal_wave(_CURRICULUM_SCOPE_ID, wave_index, [proposal])
+    store.ingest_verified_wave(
+        _CURRICULUM_SCOPE_ID, seal, [{"accepted": status == "keep"}], _CURRICULUM_VERIFIER_ID
+    )
+    # Rejected waves are not admitted, so persist keep AND discard as labeled lessons for cross-session memory.
+    record_lessons = getattr(store, "record_lessons", None)
+    if callable(record_lessons):
+        record_lessons([{"status": status, "note": note, "ts": ts_str, "metric": metric, "source": "execution-governor"}])
+    return True
+
+
+def _run_bridge_step(step: Any, *args: Any) -> bool:
+    """Run one optional bridge step; any failure (missing sibling package, corrupt state) is swallowed."""
+    try:
+        return bool(step(*args))
+    except Exception:
+        return False
+
+
+def apply_ratchet_outcome_bridge(
+    root: Path, status: str, metric: float | None, note: str, ts_str: str
+) -> dict[str, bool]:
+    """Propagate a recorded `keep`/`discard` outcome to optional sibling stores (fail-open per step)."""
+    summary = {"trial_labeled": False, "null_memory_recorded": False, "curriculum_recorded": False}
+    if status not in _BRIDGE_OUTCOME_STATUSES:
+        return summary
+    note_text = note.strip()
+    ledger = _resolve_trial_ledger_path(root)
+    summary["trial_labeled"] = _run_bridge_step(_label_latest_unlabeled_trial, ledger, status, note_text)
+    summary["null_memory_recorded"] = _run_bridge_step(_record_null_memory, root, status, metric, note_text)
+    summary["curriculum_recorded"] = _run_bridge_step(
+        _record_curriculum_outcome, root, status, metric, note_text, ts_str
+    )
+    return summary
+
+
 def _cmd_record_ratchet(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="execution-governor record-ratchet", allow_abbrev=False)
     parser.add_argument("--status", required=True, choices=("keep", "discard", "reset", "infra", "typo"))
     parser.add_argument("--metric", type=float, default=None)
-    parser.add_argument("--note", default="")
+    parser.add_argument("--note", "--reason", dest="note", default="")
+    parser.add_argument("--json", action="store_true", help="accepted for compatibility; output is always JSON")
     parser.add_argument("--cwd", "--root", dest="cwd", default=None)
     args = parser.parse_args(argv)
     root, cfg = _resolve_root_and_cfg(args.cwd)
@@ -269,7 +453,11 @@ def _cmd_record_ratchet(argv: list[str]) -> int:
     except ValueError as exc:
         print(f"execution-governor record-ratchet: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(rec, indent=2, sort_keys=True))
+    out = dict(rec)
+    out["bridge_summary"] = apply_ratchet_outcome_bridge(
+        root, str(rec.get("last_status", "")), args.metric, args.note, str(rec.get("updated_at_utc", ""))
+    )
+    print(json.dumps(out, indent=2, sort_keys=True))
     return 0
 
 
